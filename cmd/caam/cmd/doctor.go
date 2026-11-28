@@ -931,6 +931,9 @@ func checkAuthFiles() []CheckResult {
 	if result := checkClaudeKeychain(); result != nil {
 		results = append(results, *result)
 	}
+	if result := checkAgyKeychain(); result != nil {
+		results = append(results, *result)
+	}
 
 	for tool, getFileSet := range tools {
 		fileSet := getFileSet()
@@ -1110,6 +1113,42 @@ func checkClaudeKeychain() *CheckResult {
 	return check
 }
 
+// checkAgyKeychain reports on the macOS login-keychain bridge for Antigravity
+// CLI (agy). On macOS desktop sessions agy stores its OAuth token under
+// service "gemini" / account "antigravity" rather than on disk (issue #140).
+func checkAgyKeychain() *CheckResult {
+	if !keychain.Enabled() || os.Getenv("GEMINI_HOME") != "" {
+		return nil
+	}
+	check := &CheckResult{Name: "agy keychain"}
+	switch _, err := keychain.ReadAgy(); {
+	case err == nil:
+		check.Status = "pass"
+		check.Message = fmt.Sprintf("%q/%q readable in the login keychain", keychain.AgyService, keychain.AgyAccount)
+	case errors.Is(err, keychain.ErrNoKeychain):
+		return nil
+	case errors.Is(err, keychain.ErrNotFound):
+		// Stay quiet unless agy is actually installed and has no on-disk token.
+		if _, lookErr := osexec.LookPath("agy"); lookErr != nil {
+			return nil
+		}
+		if _, statErr := os.Stat(filepath.Join(os.Getenv("HOME"), ".gemini", "antigravity-cli", "antigravity-oauth-token")); statErr == nil {
+			return nil
+		}
+		check.Status = "warn"
+		check.Message = "no Antigravity item in the login keychain"
+		check.Details = "agy stores its OAuth token in the login keychain on macOS; log in with 'agy' before 'caam backup agy <profile>'"
+	case errors.Is(err, keychain.ErrDenied):
+		check.Status = "fail"
+		check.Message = "the login keychain refused access"
+		check.Details = "Unlock the login keychain and allow access when prompted, or set CAAM_KEYCHAIN=0 to fall back to ~/.gemini/antigravity-cli/antigravity-oauth-token"
+	default:
+		check.Status = "fail"
+		check.Message = err.Error()
+	}
+	return check
+}
+
 func normalizeIdentity(id string) string {
 	if id == "" {
 		return ""
@@ -1206,7 +1245,7 @@ func checkDuplicateIdentities(tool string) []CheckResult {
 // where doctor reports "OK" based on JWT expiry alone, but the token is actually
 // unusable because the refresh token has been consumed (refresh_token_reused).
 //
-// Currently only supports Codex profiles (GET /v1/me).
+// Currently only supports Codex ChatGPT logins (GET refresh.CodexVerifyURL).
 // Returns nil if the probe succeeds or the tool is not supported for probing.
 func probeVaultToken(tool, profileName string) *CheckResult {
 	if tool != "codex" {
@@ -1260,9 +1299,17 @@ func probeVaultToken(tool, profileName string) *CheckResult {
 		// working refresh token, and that 401 says nothing about the
 		// account.
 		var verifyErr *refresh.TokenVerifyError
-		if errors.As(err, &verifyErr) && verifyErr.StatusCode == http.StatusUnauthorized &&
-			codexAccessTokenLive(authPath) {
-			recordProbeVerdict(tool, profileName, false, fmt.Sprintf("access_token_rejected_http_%d", verifyErr.StatusCode), fingerprint)
+		if errors.As(err, &verifyErr) && verifyErr.StatusCode == http.StatusUnauthorized {
+			if codexAccessTokenLive(authPath) {
+				recordProbeVerdict(tool, profileName, false, fmt.Sprintf("access_token_rejected_http_%d", verifyErr.StatusCode), fingerprint)
+			} else if expiresAt, lapsed := codexAccessTokenLapsed(authPath); lapsed {
+				// The same rule decides the check: this 401 is the expected
+				// answer for a lapsed token, not a rejected login. It is
+				// typically the active profile's snapshot, which goes stale
+				// while Codex rotates the live login in place; doctor judged
+				// that profile's expiry from the live file (issue #127).
+				return lapsedCodexSnapshotResult(tool, profileName, expiresAt)
+			}
 		}
 		return classifyCodexProbeError(tool, profileName, err)
 	}
@@ -1280,6 +1327,35 @@ func codexAccessTokenLive(authPath string) bool {
 		return false
 	}
 	return health.AccessTokenRejectionIsEvidence(info.ExpiresAt, time.Now())
+}
+
+// codexAccessTokenLapsed reports whether the Codex credential at authPath
+// claims an access token expiry that has passed or falls within the rejection
+// skew, and returns that expiry. An unknown expiry is not lapsed: a 401 for
+// such a token keeps its usual meaning.
+func codexAccessTokenLapsed(authPath string) (time.Time, bool) {
+	info, err := health.ParseCodexExpiry(authPath)
+	if err != nil || info == nil || info.ExpiresAt.IsZero() {
+		return time.Time{}, false
+	}
+	return info.ExpiresAt, !health.AccessTokenRejectionIsEvidence(info.ExpiresAt, time.Now())
+}
+
+// lapsedCodexSnapshotResult reports a probe that could not judge the login
+// because the saved access token had already lapsed by its own claim.
+func lapsedCodexSnapshotResult(tool, profileName string, expiresAt time.Time) *CheckResult {
+	return &CheckResult{
+		Name:    fmt.Sprintf("%s/%s token", tool, profileName),
+		Status:  "warn",
+		Message: "could not verify token (saved access token has lapsed)",
+		Details: fmt.Sprintf(
+			"The saved copy of %s/%s holds an access token whose own expiry (%s) has passed\n"+
+				"or is minutes away, so the provider's HTTP 401 for it says nothing about the login.\n"+
+				"While a profile is in use, its CLI keeps the newer login in the live auth file;\n"+
+				"caam saves a newer live login of the same account back to the profile when\n"+
+				"you switch away from it.",
+			tool, profileName, expiresAt.UTC().Format(time.RFC3339)),
+	}
 }
 
 // recordProbeVerdict stores a live probe's answer in health metadata so
@@ -1301,8 +1377,9 @@ func recordProbeVerdict(tool, profileName string, accepted bool, reason, fingerp
 
 // classifyCodexProbeError maps a VerifyCodexToken failure onto a doctor check.
 //
-// Only a definitive rejection by the provider (HTTP 401/403) is a failure.
-// Rate limiting, server-side errors, and transport problems say nothing about
+// Only a definitive rejection by the provider (HTTP 401) is a failure. A 403
+// (a permission, policy or edge-proxy refusal of the request, issue #127),
+// rate limiting, server-side errors, and transport problems say nothing about
 // the stored credential, so they are reported as warnings that keep the HTTP
 // status for diagnosis instead of being misread as a consumed refresh token
 // (issue #78). Refresh-token reuse is never diagnosed here because the probe

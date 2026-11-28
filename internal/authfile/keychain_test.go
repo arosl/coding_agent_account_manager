@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 )
@@ -185,6 +186,9 @@ func TestExplicitClaudeConfigDoesNotUseDefaultKeychain(t *testing.T) {
 // in the keychain, the vault profile must still get a .credentials.json.
 func TestBackupCapturesKeychainToken(t *testing.T) {
 	f := newKeychainFixture(t)
+	setClaudeFixtureIdentities(t, f.vault, map[string]identity.Identity{
+		keychainCreds("at-live"): {AccountID: "account-alice", OrganizationID: "org-alice", Email: "alice@example.com"},
+	})
 	f.storeToken(keychainCreds("at-live"))
 	writeFixtureFile(t, f.statePath, keychainState("alice@example.com"))
 
@@ -260,6 +264,10 @@ func TestRestoreRejectsCredentiallessProfileBeforeKeychainMirror(t *testing.T) {
 // snapshot is back in the keychain.
 func TestRestorePushesTokenToKeychain(t *testing.T) {
 	f := newKeychainFixture(t)
+	setClaudeFixtureIdentities(t, f.vault, map[string]identity.Identity{
+		keychainCreds("at-alice"): {AccountID: "account-alice", OrganizationID: "org-alice", Email: "alice@example.com"},
+		keychainCreds("at-bob"):   {AccountID: "account-bob", OrganizationID: "org-bob", Email: "bob@example.com"},
+	})
 
 	// Two accounts backed up while each was live.
 	f.storeToken(keychainCreds("at-alice"))
@@ -296,6 +304,9 @@ func TestRestorePushesTokenToKeychain(t *testing.T) {
 // keychain still holds the previous account is exactly the bug.
 func TestRestoreFailsWhenKeychainRefuses(t *testing.T) {
 	f := newKeychainFixture(t)
+	setClaudeFixtureIdentities(t, f.vault, map[string]identity.Identity{
+		keychainCreds("at-alice"): {AccountID: "account-alice", OrganizationID: "org-alice", Email: "alice@example.com"},
+	})
 	f.storeToken(keychainCreds("at-alice"))
 	writeFixtureFile(t, f.statePath, keychainState("alice@example.com"))
 	if err := f.vault.Backup(f.fileSet, "alice"); err != nil {
@@ -348,6 +359,9 @@ func TestClearAuthFilesRemovesKeychainItem(t *testing.T) {
 // login keychain, everything falls back to files exactly as before.
 func TestBridgeIsInertWhenDisabled(t *testing.T) {
 	f := newKeychainFixture(t)
+	setClaudeFixtureIdentities(t, f.vault, map[string]identity.Identity{
+		keychainCreds("at-file"): {AccountID: "account-alice", OrganizationID: "org-alice", Email: "alice@example.com"},
+	})
 	f.storeToken(keychainCreds("at-keychain"))
 	t.Setenv("CAAM_KEYCHAIN", "0")
 
@@ -400,6 +414,10 @@ func TestClaudeActivationKeychainAvailability(t *testing.T) {
 				t.Setenv("CAAM_FAKE_KEYCHAIN_LOCKED", "")
 				incoming := keychainCreds("incoming")
 				outgoing := keychainCreds("outgoing")
+				setClaudeFixtureIdentities(t, f.vault, map[string]identity.Identity{
+					incoming: {AccountID: "account-incoming", OrganizationID: "org-incoming", Email: "incoming@example.com"},
+					outgoing: {AccountID: "account-outgoing", OrganizationID: "org-outgoing", Email: "outgoing@example.com"},
+				})
 				writeFixtureFile(t, f.credPath, incoming)
 				writeFixtureFile(t, f.statePath, keychainState("incoming@example.com"))
 				if err := f.vault.Backup(f.fileSet, "incoming"); err != nil {

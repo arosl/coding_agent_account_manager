@@ -27,6 +27,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/exec"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/passthrough"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/project"
@@ -148,7 +149,7 @@ Run 'caam' without arguments to launch the interactive TUI.`,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		// Environment exports are read-only, including when CAAM_HOME points
 		// at a new store that would otherwise trigger a legacy data migration.
-		if cmd.Name() != "env" {
+		if !isEnvironmentExport(cmd) {
 			if _, err := config.MigrateDataToCAAMHome(); err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: data migration skipped: %v\n", err)
 			}
@@ -183,7 +184,7 @@ Run 'caam' without arguments to launch the interactive TUI.`,
 		var err error
 		cfg, err = config.Load()
 		if err != nil {
-			if cmd.Name() == "env" {
+			if isEnvironmentExport(cmd) {
 				emitEvalFailure(cmd)
 			}
 			return fmt.Errorf("load config: %w", err)
@@ -229,9 +230,11 @@ func ExitCode(err error) int {
 // - Already doing validation (validate, doctor)
 // - JSON output mode (warnings would corrupt output)
 func shouldShowWarnings(cmd *cobra.Command) bool {
+	if isEnvironmentExport(cmd) {
+		return false
+	}
 	// Skip for commands that don't benefit from warnings
 	skipCommands := map[string]bool{
-		"env":        true, // Read-only exports must not mirror keychain credentials.
 		"version":    true, // Quick info command
 		"paths":      true, // Quick info command
 		"validate":   true, // Already doing token validation
@@ -672,6 +675,31 @@ func formatIdentityDisplay(id *identity.Identity) (string, string) {
 	return email, plan
 }
 
+// formatOrganizationDisplay includes Claude's stable organization ID because
+// one account can belong to multiple organizations, including organizations
+// that share a display name. Neither the email nor the name identifies a grant.
+func formatOrganizationDisplay(id *identity.Identity) string {
+	if id == nil {
+		return "unknown"
+	}
+	name := strings.TrimSpace(id.Organization)
+	orgID := strings.TrimSpace(id.OrganizationID)
+	verification := ""
+	if !id.Verified {
+		verification = " [unverified]"
+	}
+	if name != "" && orgID != "" {
+		return fmt.Sprintf("%s (%s)%s", name, orgID, verification)
+	}
+	if orgID != "" {
+		return orgID + verification
+	}
+	if name != "" {
+		return name + " (ID unknown)" + verification
+	}
+	return "unknown"
+}
+
 // getCooldownString returns a formatted string showing cooldown remaining time.
 // Returns empty string if no active cooldown or if db is unavailable.
 func getCooldownString(provider, profile string, opts health.FormatOptions) string {
@@ -846,11 +874,32 @@ var versionCmd = &cobra.Command{
 
 // backupOutput is the JSON output structure for backup command.
 type backupOutput struct {
-	Success bool   `json:"success"`
-	Tool    string `json:"tool"`
-	Profile string `json:"profile"`
-	Path    string `json:"path"`
-	Error   string `json:"error,omitempty"`
+	Success  bool     `json:"success"`
+	Tool     string   `json:"tool"`
+	Profile  string   `json:"profile"`
+	Path     string   `json:"path"`
+	Warnings []string `json:"warnings,omitempty"`
+	Error    string   `json:"error,omitempty"`
+}
+
+const claudeBackupIdentityWarning = "Claude account and organization could not be verified; unverified account labels were omitted."
+
+// Reporting a backup never initiates verification. An opaque OAuth grant can
+// be preserved offline, but its unverified labels must not look authoritative.
+func claudeBackupIdentityWarnings(profileDir string) []string {
+	path := filepath.Join(profileDir, ".credentials.json")
+	credential, err := os.ReadFile(path)
+	if err != nil {
+		return nil // API-key/helper profiles need no OAuth identity endpoint.
+	}
+	if _, err := identity.ClaudeCredentialFingerprint(credential); err != nil {
+		return nil
+	}
+	binding, err := identity.ReadClaudeIdentityBindingForCredentials(path, credential)
+	if err == nil && binding != nil {
+		return nil
+	}
+	return []string{claudeBackupIdentityWarning}
 }
 
 // backupCmd saves current auth files to the vault.
@@ -926,6 +975,9 @@ func runBackup(cmd *cobra.Command, args []string) error {
 
 	output.Success = true
 	output.Path = vault.ProfilePath(tool, profileName)
+	if tool == "claude" {
+		output.Warnings = claudeBackupIdentityWarnings(output.Path)
+	}
 
 	if jsonOutput {
 		enc := json.NewEncoder(cmd.OutOrStdout())
@@ -935,6 +987,9 @@ func runBackup(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("Backed up %s auth to profile '%s'\n", tool, profileName)
 	fmt.Printf("  Vault: %s\n", output.Path)
+	for _, warning := range output.Warnings {
+		fmt.Fprintln(cmd.ErrOrStderr(), "Warning:", warning)
+	}
 	return nil
 }
 
@@ -1205,6 +1260,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 type lsOutput struct {
 	Profiles []lsProfile `json:"profiles"`
 	Count    int         `json:"count"`
+	Warnings []string    `json:"warnings,omitempty"`
 
 	// IsolatedOnly lists isolated profiles (caam profile add) that have no
 	// vault profile of the same name, so they are not rows above. They run
@@ -1294,6 +1350,11 @@ same name also exists, so 'caam exec' works for it too. Isolated profiles with
 no vault counterpart are listed after the table; 'caam profile ls' shows them
 in detail.
 
+Claude profiles also show the organization name and stable organization ID,
+so personal and Team subscriptions sharing an email remain distinguishable.
+An [unverified] label comes from local metadata that has not been checked
+against the saved credential; listing profiles does not contact the provider.
+
 Examples:
   caam ls              # List all profiles
   caam ls claude       # List just Claude profiles
@@ -1339,6 +1400,22 @@ func runLs(cmd *cobra.Command, args []string) error {
 
 	// Collect profiles for JSON output
 	var output lsOutput
+	recordSelectionError := func(tool string, err error) {
+		if tool != "claude" || err == nil {
+			return
+		}
+		// Do not echo keychain/transport diagnostics. Listing remains useful
+		// when native authentication changes, but it must explain why no
+		// active marker can be assigned safely.
+		warning := "Claude credentials or identity changed or could not be read consistently; no profile was marked active. Retry after Claude finishes updating its authentication files."
+		if errors.Is(err, authfile.ErrInvalidCredentials) {
+			warning = "Claude credentials have conflicting or invalid verified identity bindings; no profile was marked active. Run caam verify identity claude <profile> --online for the affected profiles."
+		}
+		output.Warnings = append(output.Warnings, warning)
+		if !jsonOutput {
+			fmt.Fprintln(cmd.ErrOrStderr(), "Warning:", warning)
+		}
+	}
 
 	// Every row is a vault profile; note which also exist as isolated
 	// profiles, and collect the isolated ones with no vault row (issue #110).
@@ -1379,12 +1456,17 @@ func runLs(cmd *cobra.Command, args []string) error {
 		}
 
 		if !jsonOutput {
-			fmt.Printf("%-22s  %-9s  %-24s  %-10s  %s\n", "PROFILE", "TYPE", "EMAIL", "PLAN", "STATUS")
+			organizationColumn := ""
+			if tool == "claude" {
+				organizationColumn = fmt.Sprintf("  %-30s", "ORGANIZATION")
+			}
+			fmt.Printf("%-22s  %-9s  %-24s%s  %-10s  %s\n", "PROFILE", "TYPE", "EMAIL", organizationColumn, "PLAN", "STATUS")
 		}
 
 		// Check which is active
 		fileSet := tools[tool]()
-		activeProfile, _ := vault.ActiveProfile(fileSet)
+		activeProfile, selectionErr := vault.ActiveProfile(fileSet)
+		recordSelectionError(tool, selectionErr)
 
 		for _, p := range profiles {
 			ph, id := getProfileHealthWithIdentity(tool, p)
@@ -1429,7 +1511,11 @@ func runLs(cmd *cobra.Command, args []string) error {
 
 				email, plan := formatIdentityDisplay(id)
 				healthStr := health.FormatHealthStatus(status, ph, formatOpts)
-				fmt.Printf("%s%-20s  %-9s  %-24s  %-10s  %s\n", marker, displayName, lsTypeLabel(isolated[tool][p]), email, plan, healthStr)
+				organizationColumn := ""
+				if tool == "claude" {
+					organizationColumn = fmt.Sprintf("  %-30s", formatOrganizationDisplay(id))
+				}
+				fmt.Printf("%s%-20s  %-9s  %-24s%s  %-10s  %s\n", marker, displayName, lsTypeLabel(isolated[tool][p]), email, organizationColumn, plan, healthStr)
 				if line := lsLabelLine(description, tags); line != "" {
 					fmt.Printf("    %s\n", line)
 				}
@@ -1488,11 +1574,16 @@ func runLs(cmd *cobra.Command, args []string) error {
 
 	for tool, profiles := range allProfiles {
 		fileSet := tools[tool]()
-		activeProfile, _ := vault.ActiveProfile(fileSet)
+		activeProfile, selectionErr := vault.ActiveProfile(fileSet)
+		recordSelectionError(tool, selectionErr)
 
 		if !jsonOutput {
 			fmt.Printf("%s:\n", tool)
-			fmt.Printf("  %-22s  %-9s  %-24s  %-10s  %s\n", "PROFILE", "TYPE", "EMAIL", "PLAN", "STATUS")
+			organizationColumn := ""
+			if tool == "claude" {
+				organizationColumn = fmt.Sprintf("  %-30s", "ORGANIZATION")
+			}
+			fmt.Printf("  %-22s  %-9s  %-24s%s  %-10s  %s\n", "PROFILE", "TYPE", "EMAIL", organizationColumn, "PLAN", "STATUS")
 		}
 
 		for _, p := range profiles {
@@ -1538,7 +1629,11 @@ func runLs(cmd *cobra.Command, args []string) error {
 
 				email, plan := formatIdentityDisplay(id)
 				healthStr := health.FormatHealthStatus(status, ph, formatOpts)
-				fmt.Printf("  %s%-20s  %-9s  %-24s  %-10s  %s\n", marker, displayName, lsTypeLabel(isolated[tool][p]), email, plan, healthStr)
+				organizationColumn := ""
+				if tool == "claude" {
+					organizationColumn = fmt.Sprintf("  %-30s", formatOrganizationDisplay(id))
+				}
+				fmt.Printf("  %s%-20s  %-9s  %-24s%s  %-10s  %s\n", marker, displayName, lsTypeLabel(isolated[tool][p]), email, organizationColumn, plan, healthStr)
 				if line := lsLabelLine(description, tags); line != "" {
 					fmt.Printf("      %s\n", line)
 				}
@@ -1768,11 +1863,50 @@ Examples:
 				fmt.Printf("  [%s] %s%s\n", exists, spec.Path, required)
 				fmt.Printf("         %s\n", spec.Description)
 			}
+			if status, label, desc := toolKeychainPathStatus(tool); status != "" {
+				fmt.Printf("  [%s] %s\n", status, label)
+				fmt.Printf("         %s\n", desc)
+			}
 			fmt.Println()
 		}
 
 		return nil
 	},
+}
+
+func toolKeychainPathStatus(tool string) (status, label, desc string) {
+	if !keychain.Enabled() {
+		return "", "", ""
+	}
+	switch tool {
+	case "claude":
+		if os.Getenv("CLAUDE_CONFIG_DIR") != "" {
+			return "", "", ""
+		}
+		_, err := keychain.ReadClaude()
+		switch {
+		case err == nil:
+			return "exists", fmt.Sprintf("macOS login keychain (service %q)", keychain.ClaudeService),
+				"Claude Code OAuth token (authoritative on macOS; mirrored to ~/.claude/.credentials.json)"
+		case errors.Is(err, keychain.ErrDenied):
+			return "denied", fmt.Sprintf("macOS login keychain (service %q)", keychain.ClaudeService),
+				"Keychain access denied; unlock login keychain or set CAAM_KEYCHAIN=0"
+		}
+	case "agy":
+		if os.Getenv("GEMINI_HOME") != "" {
+			return "", "", ""
+		}
+		_, err := keychain.ReadAgy()
+		switch {
+		case err == nil:
+			return "exists", fmt.Sprintf("macOS login keychain (service %q, account %q)", keychain.AgyService, keychain.AgyAccount),
+				"Antigravity CLI OAuth token (authoritative on macOS desktop; mirrored to antigravity-oauth-token)"
+		case errors.Is(err, keychain.ErrDenied):
+			return "denied", fmt.Sprintf("macOS login keychain (service %q, account %q)", keychain.AgyService, keychain.AgyAccount),
+				"Keychain access denied; unlock login keychain or set CAAM_KEYCHAIN=0"
+		}
+	}
+	return "", "", ""
 }
 
 // clearCmd removes auth files (logout).

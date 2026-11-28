@@ -8,10 +8,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
+	caamexec "github.com/Dicklesworthstone/coding_agent_account_manager/internal/exec"
 	providerapi "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/shallow"
 	"github.com/spf13/cobra"
@@ -553,8 +554,14 @@ Examples:
   caam shallow-spawn codex-bob --reload-daemon -- codex
   caam shallow-spawn codex-bob --effort xhigh -- codex --model gpt-5.6-sol
 
-Use 'caam shallow-spawn <name> --print-env' to print the environment that
-WOULD be applied without executing anything (useful for shell wrappers).
+Use 'caam shallow-spawn <name> --print-env' to print POSIX shell unset/export
+commands for the complete launch environment, including credential removals.
+Use --json for a data-only object with set/unset fields.
+Exporting never executes a child, repairs a profile, or refreshes shared policy.
+Unsafe Claude configuration must be repaired by a normal spawn before export.
+On shell-mode errors, stdout contains a failing command ('false') so eval cannot
+silently succeed with the parent identity. Check the command's exit status:
+  env_script=$(caam shallow-spawn alice --print-env) && eval "$env_script"
 
 --reload-daemon (codex only) mirrors 'caam activate/next': after the on-disk
 auth swap it SIGTERMs any running codex app-server/mcp-server daemon so the
@@ -566,20 +573,48 @@ codex command. Codex has no '--effort' CLI flag (that spelling is a Claude-ism);
 its knob is the config key 'model_reasoning_effort', so caam translates
 '--effort xhigh' into '-c model_reasoning_effort=xhigh' injected right after
 the codex binary (issue #63). Like --reload-daemon it is a shallow-spawn flag:
-place it BEFORE '--'; it errors when the spawned command is not codex.`,
-	Args: cobra.MinimumNArgs(1),
+place it BEFORE '--'; it errors when the spawned command is not codex.
+
+--claude-oauth-token-fd N explicitly authorizes a setup token for this launch
+only. On Unix, pass a dedicated inherited read descriptor numbered 3 or higher
+(for example, an anonymous pipe from your secret manager). CAAM consumes and
+closes it before executing Claude, preserving stdin for the session. The input
+must be one nonempty token of at most 16 KiB, optionally ending in LF or CRLF;
+the producer must close its write end. Pipe reads time out after five seconds.
+The token is placed only in this child's CLAUDE_CODE_OAUTH_TOKEN environment;
+CAAM never saves it, prints it, or adds it to command-line arguments.
+
+This flag requires a Claude profile and a direct claude command (the default
+or a path whose basename is claude). Shell/env wrappers, other providers, and
+--print-env are rejected. Native Windows handles are not Unix descriptors;
+this option is unsupported there (use CAAM inside WSL). Ambient OAuth tokens
+remain filtered, including from nested shallow launches for other providers.`,
+	Args: func(cmd *cobra.Command, args []string) error {
+		if err := cobra.MinimumNArgs(1)(cmd, args); err != nil {
+			if isEnvironmentExport(cmd) {
+				emitEvalFailure(cmd)
+			}
+			return err
+		}
+		return nil
+	},
 	RunE: runShallowSpawn,
 }
 
 func init() {
+	shallowSpawnCmd.SetFlagErrorFunc(environmentFlagError)
 	shallowSpawnCmd.Flags().String("base", "", "shallow profiles base dir")
-	shallowSpawnCmd.Flags().Bool("print-env", false, "print HOME=... assignments and exit (no exec)")
+	shallowSpawnCmd.Flags().Bool("print-env", false, "print safely quoted shell unset/export commands without changing the profile or executing a child")
+	shallowSpawnCmd.Flags().Bool("json", false, "with --print-env: print data-only environment changes with set and unset fields")
 	shallowSpawnCmd.Flags().Bool("reload-daemon", false, "for codex: SIGTERM a running codex app-server/mcp-server daemon so the switched auth takes effect (it respawns on next use)")
 	shallowSpawnCmd.Flags().String("effort", "", "for codex: model reasoning effort (e.g. minimal|low|medium|high|xhigh), injected as '-c model_reasoning_effort=<effort>' since codex has no --effort flag")
 	shallowSpawnCmd.Flags().Bool("no-sync-config", false, "skip shared Claude/Codex policy refresh before exec; Claude settings must still be valid and private")
 	shallowSpawnCmd.Flags().Bool("create", false, "create the shallow profile (with EMPTY credentials) if it does not exist yet, then start the session; without this a name that does not exist is an error, so a typo cannot silently become a new identity")
 	shallowSpawnCmd.Flags().String("tool", "", "provider layout to use with --create: claude (default), codex, or agy. On an existing profile of a different provider it is an error, not a no-op.")
 	shallowSpawnCmd.Flags().Bool("allow-agent-view", false, "for claude: keep Claude Code's Agent View / background supervisor enabled instead of injecting CLAUDE_CODE_DISABLE_AGENT_VIEW=1 (opts back into Agent View, accepting that its cross-session supervisor daemon can bypass per-identity auth isolation — see issue #49)")
+	// Parse the descriptor ourselves: pflag's integer errors quote the supplied
+	// value, which could expose a token accidentally pasted in place of an FD.
+	shallowSpawnCmd.Flags().String("claude-oauth-token-fd", "", "for a direct Claude launch on Unix: consume a setup token from inherited read descriptor N (>=3), without storing or printing it")
 }
 
 // shallowProfileSyncConfigCmd reconciles a shallow profile's shared
@@ -852,10 +887,45 @@ func createShallowForSpawn(cmd *cobra.Command, mgr *shallow.Manager, name, tool 
 // unlike the host-wide activate/next path.
 var shallowCodexDaemonCheck = checkCodexDaemonScoped
 
-func runShallowSpawn(cmd *cobra.Command, args []string) error {
+func runShallowSpawn(cmd *cobra.Command, args []string) (runErr error) {
 	name := args[0]
 	rest := args[1:]
 	printEnv, _ := cmd.Flags().GetBool("print-env")
+	defer func() {
+		if printEnv && runErr != nil {
+			emitEvalFailure(cmd)
+		}
+	}()
+	jsonOutput, _ := cmd.Flags().GetBool("json")
+	if jsonOutput {
+		cmd.SilenceUsage = true
+		if !printEnv {
+			return fmt.Errorf("--json requires --print-env")
+		}
+	}
+	explicitToken := cmd.Flags().Changed("claude-oauth-token-fd")
+	tokenFD := -1
+	if explicitToken {
+		cmd.SilenceUsage = true
+		if printEnv {
+			return fmt.Errorf("--claude-oauth-token-fd cannot be combined with --print-env")
+		}
+		if !shallowTokenFDSupported {
+			return fmt.Errorf("--claude-oauth-token-fd requires Unix file descriptors; on Windows, run CAAM inside WSL")
+		}
+		rawFD, _ := cmd.Flags().GetString("claude-oauth-token-fd")
+		var err error
+		tokenFD, err = parseShallowTokenFD(rawFD)
+		if err != nil {
+			return err
+		}
+		// Authorize only the direct Claude invocation, never a generic shell or
+		// another provider running under a Claude HOME. Do this before --create
+		// can provision anything or a descriptor can be consumed.
+		if len(rest) > 0 && filepath.Base(rest[0]) != "claude" {
+			return fmt.Errorf("--claude-oauth-token-fd requires a direct claude command; shell wrappers and other commands are not supported")
+		}
+	}
 
 	mgr, err := resolveShallowManager(cmd)
 	if err != nil {
@@ -864,6 +934,9 @@ func runShallowSpawn(cmd *cobra.Command, args []string) error {
 
 	wantTool := strings.ToLower(strings.TrimSpace(mustString(cmd, "tool")))
 	createMissing, _ := cmd.Flags().GetBool("create")
+	if explicitToken && wantTool != "" && shallow.NormalizeProvider(wantTool) != "claude" {
+		return fmt.Errorf("--claude-oauth-token-fd requires a Claude shallow profile")
+	}
 
 	prof, err := mgr.Get(name)
 	if err != nil {
@@ -905,6 +978,9 @@ func runShallowSpawn(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	if explicitToken && shallow.NormalizeProvider(provider) != "claude" {
+		return fmt.Errorf("--claude-oauth-token-fd requires a Claude shallow profile")
+	}
 	// --tool names the layout to create; on a profile that already exists it
 	// can only ever be a mistake, so say so rather than silently ignoring it
 	// and spawning the wrong provider's CLI.
@@ -919,29 +995,43 @@ func runShallowSpawn(cmd *cobra.Command, args []string) error {
 	allowAgentView, _ := cmd.Flags().GetBool("allow-agent-view")
 	_, disableAgentViewSet := os.LookupEnv("CLAUDE_CODE_DISABLE_AGENT_VIEW")
 	set, scrub := shallow.SpawnEnv(provider, prof.Path, name, allowAgentView, disableAgentViewSet)
+	// Apply one credential policy to both direct launches and shell exports.
+	// Inherited credentials and home/vault overrides cannot substitute the
+	// parent account for the selected shallow profile.
+	changes := providerapi.CredentialEnvironment(shallow.NormalizeProvider(provider), providerapi.AuthModeOAuth, set)
+	changes.Unset = append(changes.Unset, scrub...)
 
 	if printEnv {
-		// Print the variables that WOULD be set, as clean KEY=VALUE lines, with
-		// HOME and SHALLOW_PROFILE first for stable output and the rest sorted.
-		fmt.Fprintf(cmd.OutOrStdout(), "HOME=%s\n", set["HOME"])
-		fmt.Fprintf(cmd.OutOrStdout(), "SHALLOW_PROFILE=%s\n", set["SHALLOW_PROFILE"])
-		extra := make([]string, 0, len(set))
-		for k := range set {
-			if k == "HOME" || k == "SHALLOW_PROFILE" {
-				continue
+		// Exporting an unsafe HOME would let wrappers bypass normal spawn's
+		// repair guard. Inspect without modifying the profile or printing a
+		// partial environment; legacy layouts still require a normal spawn.
+		if shallow.NormalizeProvider(provider) == "claude" {
+			if err := mgr.ValidateClaudeKeychainBoundary(name); err != nil {
+				cmd.SilenceUsage = true
+				return fmt.Errorf("cannot use --print-env for %q: %w", name, err)
 			}
-			extra = append(extra, k)
+			if err := mgr.ValidateClaudeConfigBoundary(name); err != nil {
+				return fmt.Errorf("cannot use --print-env for %q: %w", name, err)
+			}
 		}
-		sort.Strings(extra)
-		for _, k := range extra {
-			fmt.Fprintf(cmd.OutOrStdout(), "%s=%s\n", k, set[k])
+		if jsonOutput {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(changes)
 		}
-		return nil
+		return writeEnvironmentChanges(cmd.OutOrStdout(), changes, "export", false)
 	}
 
 	// Short form: no '-- <cmd>' means "open this profile's own provider CLI".
 	if len(rest) == 0 {
 		rest = []string{shallowSpawnHintBin(provider)}
+	}
+
+	// SECURITY (#130): upgrade legacy macOS Claude HOME layouts and fail
+	// closed on unsafe Keychain paths before any child process can start.
+	// This guard is mandatory even with --no-sync-config.
+	if shallow.NormalizeProvider(provider) == "claude" {
+		if err := mgr.RepairClaudeKeychainBoundary(name); err != nil {
+			return fmt.Errorf("prepare isolated Claude Keychain boundary for %q: %w", name, err)
+		}
 	}
 
 	// Skill-share repair (#56): user-installed skills (e.g. ~/.codex/skills
@@ -1030,16 +1120,51 @@ func runShallowSpawn(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("lookup %q: %w", rest[0], err)
 	}
 
-	// A shallow profile selects credentials from its own files. Inherited
-	// keys and tokens must not silently substitute the parent shell's account.
-	// Preserve the shallow-specific home/vault scrub before pinning its paths.
-	changes := providerapi.CredentialEnvironment(shallow.NormalizeProvider(provider), providerapi.AuthModeOAuth, set)
-	changes.Unset = append(changes.Unset, scrub...)
-	envSlice := providerapi.MergeEnvironment(os.Environ(), changes, nil)
+	var explicit map[string]string
+	if explicitToken {
+		// Read only after profile/command validation and preparation succeed.
+		// The reader closes the descriptor on every path BEFORE syscall.Exec:
+		// deferred cleanup alone cannot run when exec replaces this process.
+		token, err := readShallowClaudeOAuthToken(cmd.Context(), tokenFD)
+		if err != nil {
+			return err
+		}
+		explicit = map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": token}
+	}
+	envSlice := providerapi.MergeEnvironment(os.Environ(), changes, explicit)
 
-	// On Unix, exec the target so signals/exit propagate naturally and we
-	// don't add a stray caam process to the tree.
-	return spawnExec(binPath, rest, envSlice)
+	// On Unix, exec the target so signals/exit propagate naturally without a
+	// stray caam process; on Windows, run as a child process and propagate its
+	// exit code without Cobra usage noise.
+	err = spawnExec(binPath, rest, envSlice)
+	var exitErr *caamexec.ExitCodeError
+	if errors.As(err, &exitErr) {
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+	}
+	return err
+}
+
+// parseShallowTokenFD deliberately never quotes input in errors. The flag
+// contains a descriptor number, not a credential, but a mistaken token paste
+// must not be repeated into diagnostics or logs.
+func parseShallowTokenFD(raw string) (int, error) {
+	invalid := func() (int, error) {
+		return -1, fmt.Errorf("--claude-oauth-token-fd requires a decimal file descriptor between 3 and 2147483647; pass the token through that descriptor, not as a flag value")
+	}
+	if raw == "" {
+		return invalid()
+	}
+	for _, c := range raw {
+		if c < '0' || c > '9' {
+			return invalid()
+		}
+	}
+	fd, err := strconv.ParseUint(raw, 10, 31)
+	if err != nil || fd < 3 {
+		return invalid()
+	}
+	return int(fd), nil
 }
 
 // injectCodexEffort translates shallow-spawn's --effort flag into the config
@@ -1073,8 +1198,6 @@ func injectCodexEffort(argv []string, effort string) ([]string, error) {
 	return out, nil
 }
 
-// spawnExec replaces the current process image with the target on Unix.
-// Wrapped in a function so tests can inject a fake.
-var spawnExec = func(binPath string, args []string, env []string) error {
-	return syscall.Exec(binPath, args, env)
-}
+// spawnExec launches the target command (syscall.Exec on Unix; child process
+// execution on Windows). Wrapped in a function so tests can inject a fake.
+var spawnExec = defaultSpawnExec

@@ -263,6 +263,7 @@ func TestNativeQuotaRequiresMeasuredWindow(t *testing.T) {
 			{Provider: provider, QuotaStatus: QuotaOK, PrimaryWindow: &UsageWindow{Utilization: math.Inf(1)}},
 			{Provider: provider, QuotaStatus: QuotaOK, PrimaryWindow: &UsageWindow{UsedPercent: -1}},
 			{Provider: provider, QuotaStatus: QuotaOK, PrimaryWindow: &UsageWindow{}, SecondaryWindow: &UsageWindow{Unmeasured: true}},
+			{Provider: provider, QuotaStatus: QuotaOK, SecondaryWindow: &UsageWindow{}},
 		} {
 			if row.NumericQuotaKnown() || row.AvailabilityScore() != 0 {
 				t.Errorf("unmeasured row ranked as capacity: %+v", row)
@@ -277,6 +278,111 @@ func TestNativeQuotaRequiresMeasuredWindow(t *testing.T) {
 		row := &UsageInfo{Provider: provider, PrimaryWindow: &UsageWindow{UsedPercent: 25}}
 		if !row.NumericQuotaKnown() {
 			t.Errorf("legacy %s quota changed", provider)
+		}
+	}
+}
+
+func TestSubscriptionQuotaRequiresMeasuredGeneralWindow(t *testing.T) {
+	for _, provider := range []string{"", "claude", "codex"} {
+		for _, status := range []string{"", QuotaOK} {
+			for _, tc := range []struct {
+				name string
+				info UsageInfo
+			}{
+				{"absent windows", UsageInfo{}},
+				{"credits alone", UsageInfo{Credits: &CreditInfo{HasCredits: true, Unlimited: true}}},
+				{"premium alone", UsageInfo{TertiaryWindow: &UsageWindow{UsedPercent: 10}}},
+				{"model alone", UsageInfo{ModelWindows: map[string]*UsageWindow{"Fable": {UsedPercent: 10}}}},
+				{"complete model list alone", UsageInfo{ScopedWindows: []*UsageWindow{{Label: "Fable", UsedPercent: 10}}}},
+				{"fetch error", UsageInfo{Error: "quota request failed", PrimaryWindow: &UsageWindow{}}},
+				{"provider restriction", UsageInfo{LimitStage: "HARD_LIMIT", PrimaryWindow: &UsageWindow{}}},
+			} {
+				t.Run(provider+"/"+status+"/"+tc.name, func(t *testing.T) {
+					info := tc.info
+					info.Provider, info.QuotaStatus = provider, status
+					if info.NumericQuotaKnown() || info.AvailabilityScore() != 0 {
+						t.Fatalf("incomplete subscription quota became capacity: %+v", info)
+					}
+				})
+			}
+			for _, tc := range []struct {
+				name string
+				info UsageInfo
+			}{
+				{"measured zero", UsageInfo{PrimaryWindow: &UsageWindow{}}},
+				{"percent only", UsageInfo{PrimaryWindow: &UsageWindow{UsedPercent: 25}}},
+				{"fraction only", UsageInfo{PrimaryWindow: &UsageWindow{Utilization: 0.254}}},
+				{"weekly only", UsageInfo{SecondaryWindow: &UsageWindow{Utilization: 0.254, UsedPercent: 25}}},
+				{"weekly measured zero", UsageInfo{SecondaryWindow: &UsageWindow{}}},
+				{"optional model absent", UsageInfo{SecondaryWindow: &UsageWindow{}, ModelWindows: map[string]*UsageWindow{"Fable": nil}}},
+				{"optional scoped entry absent", UsageInfo{SecondaryWindow: &UsageWindow{}, ScopedWindows: []*UsageWindow{nil}}},
+			} {
+				t.Run(provider+"/"+status+"/"+tc.name, func(t *testing.T) {
+					info := tc.info
+					info.Provider, info.QuotaStatus = provider, status
+					if !info.NumericQuotaKnown() || info.AvailabilityScore() == 0 {
+						t.Fatalf("valid subscription measurement was rejected: %+v", info)
+					}
+				})
+			}
+		}
+		for _, status := range []string{QuotaDegraded, QuotaUnavailable, "future-status"} {
+			info := &UsageInfo{Provider: provider, QuotaStatus: status, PrimaryWindow: &UsageWindow{}}
+			if info.NumericQuotaKnown() || info.AvailabilityScore() != 0 {
+				t.Errorf("%s/%s treated status as permission to select: %+v", provider, status, info)
+			}
+		}
+	}
+}
+
+func TestQuotaValidityChecksEveryPresentWindow(t *testing.T) {
+	for _, provider := range []string{"", "claude", "codex", "cursor", "grok"} {
+		statuses := []string{QuotaOK}
+		if provider == "" || provider == "claude" || provider == "codex" {
+			statuses = append(statuses, "")
+		}
+		for _, status := range statuses {
+			for _, tc := range []struct {
+				name   string
+				window UsageWindow
+			}{
+				{"unmeasured", UsageWindow{Unmeasured: true}},
+				{"projected rollover", UsageWindow{Rolled: true}},
+				{"NaN", UsageWindow{Utilization: math.NaN()}},
+				{"positive infinity", UsageWindow{Utilization: math.Inf(1)}},
+				{"negative infinity", UsageWindow{Utilization: math.Inf(-1)}},
+				{"negative fraction", UsageWindow{Utilization: -0.1}},
+				{"fraction over cap", UsageWindow{Utilization: 1.01}},
+				{"negative percent", UsageWindow{UsedPercent: -1}},
+				{"percent over cap", UsageWindow{UsedPercent: 101}},
+			} {
+				for _, slot := range []string{"primary", "secondary", "premium", "model", "complete scoped list"} {
+					t.Run(provider+"/"+status+"/"+slot+"/"+tc.name, func(t *testing.T) {
+						info := &UsageInfo{
+							Provider: provider, QuotaStatus: status,
+							PrimaryWindow: &UsageWindow{}, SecondaryWindow: &UsageWindow{},
+							Credits: &CreditInfo{HasCredits: true, Unlimited: true},
+						}
+						window := tc.window
+						switch slot {
+						case "primary":
+							info.PrimaryWindow = &window
+						case "secondary":
+							info.SecondaryWindow = &window
+						case "premium":
+							info.TertiaryWindow = &window
+						case "model":
+							info.ModelWindows = map[string]*UsageWindow{"Fable": &window}
+						case "complete scoped list":
+							info.ModelWindows = map[string]*UsageWindow{"Fable": {Label: "Fable", UsedPercent: 10}}
+							info.ScopedWindows = []*UsageWindow{&window}
+						}
+						if info.NumericQuotaKnown() || info.AvailabilityScore() != 0 {
+							t.Fatalf("invalid %s quota became capacity: %+v", slot, info)
+						}
+					})
+				}
+			}
 		}
 	}
 }
@@ -433,7 +539,7 @@ func TestGrokDeadlineClosesInheritedProtocolPipes(t *testing.T) {
 		t.Skip("shell process fixture")
 	}
 	home := t.TempDir()
-	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"key":"SYNTHETIC"}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"key":"SYNTHETIC","expires_at":"2099-01-01T00:00:00Z"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(t.TempDir(), "grok")
@@ -486,7 +592,7 @@ func TestGrokBillingOnlyUsesReadProtocolAndLeavesCredentialUnchanged(t *testing.
 		t.Skip("shell process fixture")
 	}
 	home := t.TempDir()
-	auth := `{"key":"SYNTHETIC","email":"test@example.com"}`
+	auth := `{"key":"SYNTHETIC","email":"test@example.com","expires_at":"2099-01-01T00:00:00Z"}`
 	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(auth), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -508,7 +614,10 @@ while IFS= read -r line; do
       fi
       exit 0
       ;;
-    initialize|authenticate|session/new)
+    initialize)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"cached_token"}]}}\n' "$id"
+      ;;
+    authenticate|session/new)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"synthetic"}}\n' "$id"
       ;;
     *) exit 1 ;;
@@ -580,7 +689,7 @@ func TestGrokAuthRejectionClassification(t *testing.T) {
 		t.Skip("shell process fixture")
 	}
 	home := t.TempDir()
-	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"key":"SYNTHETIC"}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"key":"SYNTHETIC","expires_at":"2099-01-01T00:00:00Z"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	bin := filepath.Join(t.TempDir(), "grok")

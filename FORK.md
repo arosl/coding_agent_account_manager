@@ -10,6 +10,11 @@ agents run in herdr, with no tmux or WezTerm (ACFS bead acfs-7mu.3).
 The fork follows upstream closely. It carries only the changes below, keeps
 them small, and merges upstream regularly. It adds no features of its own.
 
+**Merge point:** upstream `main` at
+[`13fb0ce`](https://github.com/Dicklesworthstone/coding_agent_account_manager/commit/13fb0ce9b3e2f964c94d730412f11e6dfd2d2459)
+(v0.1.27, 2026-11-24), merged on 2026-11-28; the fork's release from it is
+`v0.1.27-herdr.1`.
+
 ## The delta
 
 | File | Change |
@@ -21,14 +26,16 @@ them small, and merges upstream regularly. It adds no features of its own.
 | `internal/deploy/deploy.go` | `caam setup distributed`: the service PATH check also looks for `herdr`; the installer it runs on a remote of another platform is the fork's |
 | `internal/update/update.go` | `caam update` looks for releases in `arosl`, so it never replaces the fork's binary with upstream's |
 | `install.sh` | `REPO_OWNER="arosl"`: it installs the fork's releases |
+| `install.sh`, `release_signature_kind` | a `-herdr.<n>` tag is the fork's release, checked with cosign, not with upstream's minisign key (the section "Releases") |
 | `install.sh`, `--archive-sha256` | the release archive must have the caller's SHA-256 pin (the section "Releases"); a pinned install never falls back to a source build |
-| `internal/installscript/archive_pin_test.go` | tests for the pins |
+| `internal/installscript/archive_pin_test.go` | tests for the pins and for a `-herdr.<n>` release's cosign check |
+| `internal/installscript/install_script_test.go` | upstream's tests expect the owner `arosl` in the source tarball URL and the cosign identity |
 | `.goreleaser.yaml` | releases go to `arosl`, not as prereleases; no Homebrew formula or Scoop manifest is published (the tap and bucket are upstream's) |
 | `.github/workflows/release.yml` | `workflow_dispatch`, so a release can start on a tag by hand |
 | `.github/workflows/notify-acfs.yml` | the job runs only in upstream's repository; the fork has no `ACFS_DISPATCH_TOKEN`, and the ACFS fork pins caam by tag |
 | `internal/coordinator/herdr_test.go`, `testdata/herdr_pane_list.json` | tests with a stand-in `herdr`; the fixture has herdr 0.9.3's pane list shape |
 | `internal/deploy/deploy_test.go` | the PATH check's cases for herdr |
-| `.beads/` | not tracked, except its `.gitignore`, which ignores everything: the fork keeps its bead queue local, because br writes the local user name and checkout path into every bead and the fork is public |
+| `.beads/` | not tracked, except its `.gitignore`, which ignores everything: the fork keeps its bead queue local, because br writes the local user name and checkout path into every bead and the fork is public. A merge that brings upstream's `.beads/issues.jsonl` writes it over the local one (git treats an ignored file as expendable): before any other br command, `br sync --flush-only --force --no-auto-import` writes the local queue back from `beads.db` |
 | `FORK.md` | this file |
 
 ## How the coordinator uses herdr
@@ -63,12 +70,15 @@ push starts no workflow run, so a release is started by hand:
 checks the signature and one archive's checksum. A tag without a release
 is never referenced.
 
-`install.sh` checks that signature with cosign (the identity
+Upstream's `install.sh` picks the signature check from the release version
+and requires minisign from 0.1.18 on. The fork's reads a `-herdr.<n>` tag
+as a fork release and checks that signature with cosign (the identity
 `https://github.com/arosl/coding_agent_account_manager/.github/workflows/release.yml@refs/tags/<tag>`),
 because a fork release has no `SHA256SUMS.minisig`: that signature needs
-upstream's key. So the installer needs `cosign` (upstream's releases need
-`minisign`); without it, it refuses, unless `CI=true` or `NONINTERACTIVE=1`
-lets it fall back to the checksum alone, as upstream's installer does.
+upstream's key. Every other version keeps upstream's policy. So the
+installer needs `cosign` (upstream's releases need `minisign`); without it,
+it refuses, with `CI=true` or `NONINTERACTIVE=1` too, as upstream's installer
+does since v0.1.26, unless the archive matched its pin (below).
 
 `--archive-sha256 [<platform>=]<hex>` (repeatable; `linux_amd64=…`, or
 `linux-amd64=…` as ACFS spells nhm's platforms) gives the SHA-256 the
@@ -99,5 +109,12 @@ fork through its installer (or ACFS's `acfs update`).
   them would conflict with upstream merges. Read the coordinator's backend
   list as including herdr.
 - **The module path** stays `github.com/Dicklesworthstone/coding_agent_account_manager`.
+- **AGENTS.md's "DSR only" policy** (no GitHub Actions) is upstream's, for
+  its repository and its minisign key. The fork has neither DSR nor that key,
+  and releases through `release.yml` as "Releases" says.
+- **`TestInstallerLinuxDistributionMatrix`** (opt-in,
+  `CAAM_INSTALLER_DISTRIBUTION_TESTS=1`) installs upstream's v0.1.25 by
+  version. The fork has no such release, so the test is for upstream's
+  repository only.
 
 A change to this list gets a bead first, so the delta stays listed.

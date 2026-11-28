@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
 var engineNow = time.Date(2026, 10, 6, 20, 0, 0, 0, time.UTC)
@@ -42,6 +45,10 @@ func engineGrant(t *testing.T, provider string, expiry time.Time) Grant {
 	}
 	if err := os.WriteFile(grant.AuthPath, engineAuth(provider, expiry, "test-access-before"), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if provider == "claude" {
+		writeSyncBinding(t, grant.AuthPath, engineAuth(provider, expiry, "test-access-before"),
+			AccountIdentity{AccountID: "test-account", OrganizationID: "test-organization", Email: "keepalive@example.invalid"}, true)
 	}
 	grant = inspectGrant(grant, []string{filepath.Join(home, "vault")})
 	if grant.BlockedReason != "" {
@@ -82,6 +89,130 @@ func runEngine(t *testing.T, grant Grant, opts Options) Result {
 	return results[0]
 }
 
+type keepaliveIdentityTransport func(*http.Request) (*http.Response, error)
+
+func (f keepaliveIdentityTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestRunClaudeVerificationBindsCapturedTokensAndCachesOffline(t *testing.T) {
+	for _, behavior := range []string{"success", "endpoint unavailable", "concurrent replacement"} {
+		t.Run(behavior, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			grant := engineGrant(t, "claude", now.Add(6*time.Hour))
+			// Simulate a native refresh: the old proof no longer binds either
+			// token pair even though the old local account label remains.
+			current := engineAuth("claude", now.Add(6*time.Hour), "rotated-access")
+			writeSyncFile(t, grant.AuthPath, current)
+			grant = inspectGrant(Grant{Provider: "claude", Kind: "host", Home: grant.Home, AuthPath: grant.AuthPath,
+				IdentityPath: grant.IdentityPath, Env: grant.Env}, nil)
+			opts := engineOptions(t, "claude", filepath.Join(t.TempDir(), "must-not-run"))
+			opts.Now = func() time.Time { return now }
+			calls, synchronized := 0, 0
+			opts.IdentityClient = &http.Client{Transport: keepaliveIdentityTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.URL.Scheme != "https" || req.URL.Host != "api.anthropic.com" || req.URL.Path != "/api/oauth/profile" || req.Header.Get("Authorization") != "Bearer rotated-access" {
+					t.Error("verification did not use the captured access token at the fixed provider endpoint")
+				}
+				if behavior == "endpoint unavailable" {
+					return nil, errors.New("transport diagnostic with rotated-access and test-refresh")
+				}
+				if behavior == "concurrent replacement" {
+					writeSyncFile(t, grant.AuthPath, engineAuth("claude", now.Add(7*time.Hour), "other-organization"))
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"account":{"uuid":"test-account","email":"keepalive@example.invalid"},"organization":{"uuid":"team-organization","name":"Team"}}`)), Header: make(http.Header)}, nil
+			})}
+			opts.AfterRenew = func(_ context.Context, _ Grant, snapshot CredentialSnapshot) ([]SyncResult, error) {
+				synchronized++
+				if snapshot.claudeIdentity == nil || snapshot.Identity.OrganizationID != "team-organization" || !snapshot.claudeIdentity.MatchesCredentials(current) {
+					t.Fatal("synchronization received an unbound organization identity")
+				}
+				return nil, nil
+			}
+			result := runEngine(t, grant, opts)
+			if !result.Success || result.Attempted || calls != 1 {
+				t.Fatalf("identity-only synchronization unexpectedly ran a native command: %+v, calls=%d", result, calls)
+			}
+			if behavior == "success" {
+				if synchronized != 1 {
+					t.Fatal("verified exact token pair did not reach synchronization")
+				}
+				// A new discovery simulates a process restart; it must use the
+				// persisted proof even with the endpoint now unavailable.
+				grant = inspectGrant(Grant{Provider: "claude", Kind: "host", Home: grant.Home, AuthPath: grant.AuthPath,
+					IdentityPath: grant.IdentityPath, Env: grant.Env}, nil)
+				opts.IdentityClient.Transport = keepaliveIdentityTransport(func(*http.Request) (*http.Response, error) {
+					t.Fatal("cached identity introduced an unnecessary online dependency")
+					return nil, nil
+				})
+				result = runEngine(t, grant, opts)
+				if !result.Success || synchronized != 2 {
+					t.Fatalf("restart lost verified identity: %+v", result)
+				}
+			} else if synchronized != 0 || len(result.Sync) != 1 || result.Sync[0].Status != "skipped" {
+				t.Fatalf("uncertain identity allowed synchronization: %+v", result)
+			}
+			encoded, _ := json.Marshal(result)
+			if strings.Contains(string(encoded), "rotated-access") || strings.Contains(string(encoded), "test-refresh") {
+				t.Fatal("identity verification leaked a credential through diagnostics")
+			}
+		})
+	}
+}
+
+func TestRunClaudeRefusesChangedCredentialsBehindStaleMetadata(t *testing.T) {
+	grant := engineGrant(t, "claude", engineNow.Add(time.Hour))
+	writeSyncFile(t, grant.AuthPath, engineAuth("claude", engineNow.Add(time.Hour), "another-access-token"))
+	opts := engineOptions(t, "claude", filepath.Join(t.TempDir(), "must-not-run"))
+	result := runEngine(t, grant, opts)
+	if result.Attempted || result.Success || result.Reason != "account_changed_since_discovery" {
+		t.Fatalf("stale metadata authorized a substituted token: %+v", result)
+	}
+}
+
+func TestRunClaudeRenewsExpiredBoundTokenBeforeIdentityVerification(t *testing.T) {
+	for _, unavailable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("endpoint_unavailable=%t", unavailable), func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			grant := engineGrant(t, "claude", now.Add(-time.Hour))
+			next := filepath.Join(t.TempDir(), "renewed.json")
+			writeSyncFile(t, next, engineAuth("claude", now.Add(6*time.Hour), "renewed-active"))
+			t.Setenv("CAAM_TEST_RENEWED_CREDENTIAL", next)
+			opts := engineOptions(t, "claude", engineCLI(t, `cp "$CAAM_TEST_RENEWED_CREDENTIAL" "$HOME/.claude/.credentials.json"`))
+			opts.Now = func() time.Time { return now }
+			calls, synchronized := 0, 0
+			opts.IdentityClient = &http.Client{Transport: keepaliveIdentityTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.Header.Get("Authorization") != "Bearer renewed-active" {
+					t.Fatal("keepalive attempted online verification using the expired token")
+				}
+				if unavailable {
+					return nil, errors.New("endpoint unavailable")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"account":{"uuid":"test-account","email":"keepalive@example.invalid"},"organization":{"uuid":"test-organization"}}`)), Header: make(http.Header)}, nil
+			})}
+			opts.AfterRenew = func(context.Context, Grant, CredentialSnapshot) ([]SyncResult, error) {
+				synchronized++
+				return nil, nil
+			}
+			result := runEngine(t, grant, opts)
+			if !result.Attempted || calls != 1 {
+				t.Fatalf("expired bound token could not reach native renewal: %+v, requests=%d", result, calls)
+			}
+			if unavailable {
+				if result.Success || result.Reason != "renewed_identity_unverified" || synchronized != 0 {
+					t.Fatalf("unverified rotation reached saved credentials: %+v", result)
+				}
+			} else if !result.Success || result.Status != "rotated" || synchronized != 1 {
+				t.Fatalf("verified native rotation did not complete: %+v", result)
+			}
+			if string(readSyncFile(t, grant.AuthPath)) != string(readSyncFile(t, next)) {
+				t.Fatal("identity verification rewrote the native token generation")
+			}
+		})
+	}
+}
+
 func TestRunNativeUsesLiveOwnerAndScrubsOverrides(t *testing.T) {
 	for _, provider := range []string{"claude", "grok"} {
 		t.Run(provider, func(t *testing.T) {
@@ -90,6 +221,10 @@ func TestRunNativeUsesLiveOwnerAndScrubsOverrides(t *testing.T) {
 			next := filepath.Join(t.TempDir(), "next.json")
 			if err := os.WriteFile(next, engineAuth(provider, engineNow.Add(6*time.Hour), "test-access-after"), 0600); err != nil {
 				t.Fatal(err)
+			}
+			if provider == "claude" {
+				writeSyncBinding(t, next, readSyncFile(t, next), grant.Identity, true)
+				t.Setenv("CAAM_KEEPALIVE_NEXT_BINDING", filepath.Join(filepath.Dir(next), identity.ClaudeIdentityCacheFile))
 			}
 			t.Setenv("CAAM_KEEPALIVE_CAPTURE", capture)
 			t.Setenv("CAAM_KEEPALIVE_NEXT", next)
@@ -107,7 +242,8 @@ printf 'provider might echo test-access-after test-refresh\n' >&2
 			if provider == "claude" {
 				script += `test -z "${CLAUDE_CONFIG_DIR:-}"
 test "$CLAUDE_CODE_DISABLE_AGENT_VIEW" = 1
-cp "$CAAM_KEEPALIVE_NEXT" "$HOME/.claude/.credentials.json"`
+cp "$CAAM_KEEPALIVE_NEXT" "$HOME/.claude/.credentials.json"
+cp "$CAAM_KEEPALIVE_NEXT_BINDING" "$HOME/.claude/.caam-identity.json"`
 			} else {
 				script += `test "$GROK_HOME" = "$HOME/.grok"
 cp "$CAAM_KEEPALIVE_NEXT" "$GROK_HOME/auth.json"`
@@ -135,7 +271,7 @@ cp "$CAAM_KEEPALIVE_NEXT" "$GROK_HOME/auth.json"`
 			}
 			expectedArgs := []string{"models"}
 			if provider == "claude" {
-				expectedArgs = []string{"-p", "ping", "--model", "haiku", "--effort", "low",
+				expectedArgs = []string{"-p", "ping", "--output-format", "json", "--model", "haiku", "--effort", "low",
 					"--safe-mode", "--max-turns", "1",
 					"--no-session-persistence", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 					"--setting-sources", "project", "--settings", `{"disableAllHooks":true,"disableClaudeAiConnectors":true}`,
@@ -473,7 +609,7 @@ func TestRunTimeoutIsBoundedAndDoesNotSync(t *testing.T) {
 	}
 	started := time.Now()
 	result := runEngine(t, grant, opts)
-	if result.Success || !result.Attempted || result.Reason != "native_cli_timeout" || called {
+	if result.Success || !result.Attempted || result.Reason != "native_cli_timeout" || called || result.NativeExitCode != nil {
 		t.Fatalf("unexpected timeout result: %+v, sync=%v", result, called)
 	}
 	if time.Since(started) > time.Second {
@@ -507,6 +643,115 @@ wait`))
 	time.Sleep(250 * time.Millisecond)
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("native descendant survived cancellation (stat error %v)", err)
+	}
+}
+
+// A Claude request can fail inside the TTL window while the credential file
+// still looks valid. The result must say why from Claude's JSON result
+// without carrying its message text, and leave no temp files.
+func TestRunReportsNativeFailureWithoutProviderText(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	grant := engineGrant(t, "claude", engineNow.Add(time.Hour))
+	script := `printf '%s' '{"type":"result","subtype":"success","is_error":true,"api_error_status":401,"terminal_reason":"api_error","result":"API Error: Request rejected (401) test-access-before test-refresh"}'
+printf 'stderr might echo test-access-before\n' >&2
+exit 1`
+	opts := engineOptions(t, "claude", engineCLI(t, script))
+	result := runEngine(t, grant, opts)
+	if result.Success || !result.Attempted || result.Status != "failed" || result.Reason != "native_cli_failed" {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if result.NativeExitCode == nil || *result.NativeExitCode != 1 || result.NativeAPIErrorStatus != 401 || result.NativeTerminalReason != "api_error" {
+		t.Fatalf("native failure details missing: %+v", result)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"native_exit_code":1`, `"native_api_error_status":401`, `"native_terminal_reason":"api_error"`} {
+		if !strings.Contains(string(encoded), want) {
+			t.Errorf("JSON result lacks %s: %s", want, encoded)
+		}
+	}
+	for _, secret := range []string{"API Error", "Request rejected", "test-access-before", "test-refresh", "stderr might echo"} {
+		if strings.Contains(string(encoded), secret) {
+			t.Errorf("result leaked provider text %q: %s", secret, encoded)
+		}
+	}
+	if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
+		t.Fatalf("native run left temporary files behind: %v, error %v", entries, err)
+	}
+}
+
+// A 429 means the API accepted the login and refused only the request, so a
+// credential that passes every check is healthy: rate_limited, success, and
+// the usual vault sync (#129). A 429 never excuses a failed credential check.
+func TestRunTreatsRateLimitedRequestAsHealthy(t *testing.T) {
+	script := `printf '%s' '{"type":"result","is_error":true,"api_error_status":429,"terminal_reason":"api_error","result":"API Error: Request rejected (429)"}'
+exit 1`
+	grant := engineGrant(t, "claude", engineNow.Add(time.Hour))
+	opts := engineOptions(t, "claude", engineCLI(t, script))
+	synced := 0
+	opts.AfterRenew = func(context.Context, Grant, CredentialSnapshot) ([]SyncResult, error) {
+		synced++
+		return []SyncResult{{Profile: "max100", Status: "synced"}}, nil
+	}
+	result := runEngine(t, grant, opts)
+	if !result.Success || !result.Attempted || result.Status != "rate_limited" || result.Reason != "" || synced != 1 {
+		t.Fatalf("rate-limited request with a valid credential: %+v (synced %d)", result, synced)
+	}
+	if result.NativeExitCode == nil || *result.NativeExitCode != 1 || result.NativeAPIErrorStatus != 429 {
+		t.Fatalf("rate limit details missing: %+v", result)
+	}
+
+	expired := engineGrant(t, "claude", engineNow.Add(-time.Minute))
+	if result := runEngine(t, expired, engineOptions(t, "claude", engineCLI(t, script))); result.Success || result.Status != "failed" || result.Reason != "still_expired" {
+		t.Fatalf("a 429 excused an expired credential: %+v", result)
+	}
+}
+
+func TestRunDropsUnverifiableNativeFailureFields(t *testing.T) {
+	for _, tc := range []struct{ name, stdout string }{
+		{"no output", ``},
+		{"plain text", `API Error: 429 test-access-before`},
+		{"not a result object", `{"type":"assistant","api_error_status":429,"terminal_reason":"api_error"}`},
+		{"free text reason", `{"type":"result","api_error_status":600,"terminal_reason":"API Error test-access-before"}`},
+		{"uppercase reason", `{"type":"result","api_error_status":99,"terminal_reason":"Api_Error"}`},
+		{"overlong reason", `{"type":"result","api_error_status":"429","terminal_reason":"` + strings.Repeat("a", 65) + `"}`},
+		{"fractional status", `{"type":"result","api_error_status":429.5,"terminal_reason":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			grant := engineGrant(t, "claude", engineNow.Add(time.Hour))
+			stdout := filepath.Join(t.TempDir(), "stdout")
+			if err := os.WriteFile(stdout, []byte(tc.stdout), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("CAAM_KEEPALIVE_STDOUT", stdout)
+			opts := engineOptions(t, "claude", engineCLI(t, `cat "$CAAM_KEEPALIVE_STDOUT"; exit 3`))
+			result := runEngine(t, grant, opts)
+			if result.Reason != "native_cli_failed" || result.NativeExitCode == nil || *result.NativeExitCode != 3 {
+				t.Fatalf("exit code not reported: %+v", result)
+			}
+			if result.NativeAPIErrorStatus != 0 || result.NativeTerminalReason != "" {
+				t.Fatalf("unverifiable native fields were reported: %+v", result)
+			}
+		})
+	}
+}
+
+func TestRunNativeFailureDetailsOnlyForUnsuccessfulExit(t *testing.T) {
+	grant := engineGrant(t, "claude", engineNow.Add(time.Hour))
+	ok := engineCLI(t, `printf '%s' '{"type":"result","is_error":false,"terminal_reason":"completed","result":"pong"}'`)
+	if result := runEngine(t, grant, engineOptions(t, "claude", ok)); !result.Success || result.Status != "still_valid" ||
+		result.NativeExitCode != nil || result.NativeAPIErrorStatus != 0 || result.NativeTerminalReason != "" {
+		t.Fatalf("successful native run reported failure details: %+v", result)
+	}
+	grok := engineGrant(t, "grok", engineNow.Add(time.Hour))
+	failed := engineCLI(t, `printf '{"type":"result","api_error_status":401,"terminal_reason":"api_error"}'; exit 17`)
+	result := runEngine(t, grok, engineOptions(t, "grok", failed))
+	if result.Reason != "native_cli_failed" || result.NativeExitCode == nil || *result.NativeExitCode != 17 ||
+		result.NativeAPIErrorStatus != 0 || result.NativeTerminalReason != "" {
+		t.Fatalf("Grok failure should report only its exit code: %+v", result)
 	}
 }
 

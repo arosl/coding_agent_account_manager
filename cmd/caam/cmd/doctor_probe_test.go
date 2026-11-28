@@ -3,12 +3,15 @@ package cmd
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,10 +22,13 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/agent"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/coordinator"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/keychain"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider"
 	cursorprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/cursor"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/refresh"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/testutil"
 )
 
 func TestDoctorValidatesIsolatedCursorCredentials(t *testing.T) {
@@ -94,7 +100,8 @@ func TestDoctorValidatesIsolatedCursorCredentials(t *testing.T) {
 
 // Issue #78: doctor used to report every non-200 probe answer as "access token
 // rejected by API" with refresh-token-reuse guidance, sending users into an
-// unnecessary re-login on a 429 or 5xx. Only 401/403 may fail the check.
+// unnecessary re-login on a 429 or 5xx. Issue #127 extends this to 403:
+// permission or edge-proxy refusals are not proof of a rejected credential.
 func TestClassifyCodexProbeError(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -111,11 +118,18 @@ func TestClassifyCodexProbeError(t *testing.T) {
 			wantDetail:  "caam login codex work",
 		},
 		{
-			name:        "403 fails",
+			name:        "403 warns without diagnosing the credential",
 			err:         &refresh.TokenVerifyError{StatusCode: 403, Attempts: 1},
-			wantStatus:  "fail",
-			wantMessage: "access token rejected by API (HTTP 403)",
-			wantDetail:  "HTTP 403",
+			wantStatus:  "warn",
+			wantMessage: "could not verify token (unexpected HTTP 403)",
+			wantDetail:  "neither an acceptance",
+		},
+		{
+			name:        "wrapped 403 remains inconclusive",
+			err:         fmt.Errorf("probe: %w", &refresh.TokenVerifyError{StatusCode: 403, Attempts: 2}),
+			wantStatus:  "warn",
+			wantMessage: "could not verify token (unexpected HTTP 403)",
+			wantDetail:  "nor a credential rejection",
 		},
 		{
 			name:        "429 warns and keeps the status",
@@ -181,6 +195,178 @@ func TestClassifyCodexProbeError(t *testing.T) {
 			// never by this probe, so it must not be asserted for non-rejections.
 			if got.Status != "fail" && strings.Contains(got.Details, "refresh_token_reused") {
 				t.Errorf("non-rejection must not diagnose refresh_token_reused: %q", got.Details)
+			}
+			if got.Status != "fail" && (strings.Contains(got.Details, "caam login") || strings.Contains(got.Details, "caam refresh")) {
+				t.Errorf("inconclusive probe recommended changing credentials: %q", got.Details)
+			}
+		})
+	}
+}
+
+// Exercise the real doctor probe, not only its error formatter. Unknown,
+// accepted, and rejected saved health must ALL survive an inconclusive 403.
+// The live and saved auth files may be in use by independent native processes.
+func TestProbeVaultTokenForbiddenPreservesCredentialsAndHealth(t *testing.T) {
+	for _, prior := range []string{"unknown", "accepted", "rejected"} {
+		t.Run(prior, func(t *testing.T) {
+			vaultDir, store := setupCodexVerificationVault(t)
+			data := writeCodexVaultAuth(t, vaultDir, "work", "synthetic-refresh-token", time.Now().Add(24*time.Hour))
+			liveRoot := t.TempDir()
+			t.Setenv("CODEX_HOME", liveRoot)
+			writeNativeTestCredential(t, filepath.Join(liveRoot, "auth.json"), string(data))
+			if prior != "unknown" {
+				verdict := health.ProviderVerification{
+					Accepted: prior == "accepted", At: time.Now().Add(-time.Hour),
+					Fingerprint: health.CodexCredentialFingerprint(data),
+				}
+				if prior == "rejected" {
+					verdict.Reason = "refresh_token_invalidated"
+				}
+				if err := store.RecordProviderVerification("codex", "work", verdict); err != nil {
+					t.Fatal(err)
+				}
+			}
+			beforeHealth, err := store.GetProfile("codex", "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			beforeJSON, err := json.Marshal(beforeHealth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			liveBefore, err := captureBackupTree(liveRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			vaultBefore, err := captureBackupTree(vaultDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var requests, refreshes int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				if r.Method != http.MethodGet || r.ContentLength > 0 {
+					t.Error("diagnostic attempted a write or token exchange")
+				}
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte("<html>edge-proxy-response-must-not-be-logged</html>"))
+			}))
+			defer server.Close()
+			oldURL, oldRefresh := refresh.CodexVerifyURL, refresh.RefreshCodexToken
+			refresh.CodexVerifyURL = server.URL
+			refresh.RefreshCodexToken = func(context.Context, string) (*refresh.TokenResponse, error) {
+				refreshes++
+				return nil, errors.New("unexpected refresh")
+			}
+			defer func() { refresh.CodexVerifyURL, refresh.RefreshCodexToken = oldURL, oldRefresh }()
+
+			result := probeVaultToken("codex", "work")
+			if result == nil || result.Status != "warn" || !strings.Contains(result.Message, "403") || requests != 1 || refreshes != 0 {
+				t.Fatalf("403 was not a read-only warning: result=%+v requests=%d refreshes=%d", result, requests, refreshes)
+			}
+			encoded, err := json.Marshal(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, forbidden := range []string{"caam login", "caam refresh", "refresh_token_reused", "edge-proxy-response-must-not-be-logged", "synthetic-refresh-token"} {
+				if strings.Contains(string(encoded), forbidden) {
+					t.Fatalf("unsafe doctor diagnostic contains %q", forbidden)
+				}
+			}
+			afterHealth, err := store.GetProfile("codex", "work")
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterJSON, err := json.Marshal(afterHealth)
+			if err != nil || string(beforeJSON) != string(afterJSON) {
+				t.Fatalf("inconclusive 403 changed provider verification: %v", err)
+			}
+			assertBackupTreeUnchanged(t, liveRoot, liveBefore)
+			assertBackupTreeUnchanged(t, vaultDir, vaultBefore)
+		})
+	}
+}
+
+// Issue #127, after the probe moved to an endpoint that answers 401 for an
+// invalid token: Codex rotates the ACTIVE profile's login in place, so its
+// vault snapshot goes stale (caam writes the newer login back only when it
+// switches away, internal/authfile/switch.go) and the snapshot's access
+// token lapses while the live login is fresh. doctor judges
+// the active profile's expiry from the live file, then probes the snapshot's
+// lapsed access token and gets the expected 401. That 401 says nothing about
+// the login, so it must not fail the check or advise a re-login, while a 401
+// for an access token that is still live by its own claim still fails.
+func TestDoctorStaleActiveCodexSnapshotIsNotARejectedLogin(t *testing.T) {
+	jwt := func(exp time.Time) string {
+		claims, err := json.Marshal(map[string]any{"email": "work@example.com", "exp": exp.Unix()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".SYNTHETIC"
+	}
+	codexAuth := func(exp time.Time, refreshToken string) string {
+		return fmt.Sprintf(`{"auth_mode":"chatgpt","tokens":{"id_token":%q,"access_token":%q,"refresh_token":%q}}`,
+			jwt(exp), jwt(exp), refreshToken)
+	}
+	for _, tc := range []struct {
+		name       string
+		snapshot   time.Duration
+		wantStatus string
+	}{
+		{"lapsed snapshot", -2 * time.Hour, "warn"},
+		{"snapshot within clock skew", 2 * time.Minute, "warn"},
+		{"live snapshot", 9 * 24 * time.Hour, "fail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vaultDir, store := setupCodexVerificationVault(t)
+			liveRoot := t.TempDir()
+			t.Setenv("CODEX_HOME", liveRoot)
+			tools["codex"] = authfile.CodexAuthFiles
+			snapshotExpiry := time.Now().Add(tc.snapshot)
+			writeNativeTestCredential(t, filepath.Join(vaultDir, "codex", "work", "auth.json"),
+				codexAuth(snapshotExpiry, "SYNTHETIC-SNAPSHOT-REFRESH"))
+			writeNativeTestCredential(t, filepath.Join(liveRoot, "auth.json"),
+				codexAuth(time.Now().Add(9*24*time.Hour), "SYNTHETIC-LIVE-REFRESH"))
+
+			var probed []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				probed = append(probed, r.Header.Get("Authorization"))
+				w.WriteHeader(http.StatusUnauthorized)
+			}))
+			defer server.Close()
+			oldURL := refresh.CodexVerifyURL
+			refresh.CodexVerifyURL = server.URL
+			defer func() { refresh.CodexVerifyURL = oldURL }()
+
+			var check *CheckResult
+			for _, result := range checkAuthFiles() {
+				if result.Name == "codex" && !strings.Contains(result.Message, "profile: work") {
+					t.Fatalf("live login was not matched to the work profile: %+v", result)
+				}
+				if result.Name == "codex/work token" {
+					check = &result
+				}
+			}
+			if len(probed) != 1 || probed[0] != "Bearer "+jwt(snapshotExpiry) {
+				t.Fatalf("doctor did not probe the snapshot's access token once: %q", probed)
+			}
+			if check == nil || check.Status != tc.wantStatus {
+				t.Fatalf("doctor token check = %+v, want status %q", check, tc.wantStatus)
+			}
+			if tc.wantStatus == "fail" {
+				return
+			}
+			encoded, err := json.Marshal(check)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, forbidden := range []string{"caam login", "caam refresh", "refresh_token_reused", "rejected"} {
+				if strings.Contains(string(encoded), forbidden) {
+					t.Fatalf("expected 401 for a lapsed snapshot diagnosed as a rejection (%q): %s", forbidden, encoded)
+				}
+			}
+			if h, _ := store.GetProfile("codex", "work"); h != nil && !h.ProviderRejectedAt.IsZero() {
+				t.Fatalf("lapsed snapshot's 401 was recorded as a provider rejection: %+v", h)
 			}
 		})
 	}
@@ -344,5 +530,37 @@ func TestHeldAccountsCheck(t *testing.T) {
 	r, ok = heldAccountsCheck(accounts, path, now)
 	if !ok || r.Status != "warn" || !strings.Contains(r.Message, "all 2 accounts") {
 		t.Fatalf("all held: %+v", r)
+	}
+}
+
+func TestAgyKeychainDoctorAndPathsStatus(t *testing.T) {
+	items := testutil.FakeKeychain(t)
+	t.Setenv("GEMINI_HOME", "")
+
+	encoded := "go-keyring-base64:" + base64.StdEncoding.EncodeToString([]byte(`{"auth_method":"oauth","token":"SYNTHETIC"}`))
+	testutil.FakeKeychainStore(t, items, keychain.AgyService, keychain.AgyAccount, encoded)
+
+	if check := checkAgyKeychain(); check == nil || check.Status != "pass" || !strings.Contains(check.Message, keychain.AgyService) {
+		t.Fatalf("checkAgyKeychain() readable = %+v, want pass", check)
+	}
+	if status, label, _ := toolKeychainPathStatus("agy"); status != "exists" || !strings.Contains(label, keychain.AgyAccount) {
+		t.Fatalf("toolKeychainPathStatus(agy) readable = (%q, %q), want exists", status, label)
+	}
+
+	t.Setenv("CAAM_FAKE_KEYCHAIN_LOCKED", "1")
+	if check := checkAgyKeychain(); check == nil || check.Status != "fail" {
+		t.Fatalf("checkAgyKeychain() locked = %+v, want fail", check)
+	}
+	if status, _, _ := toolKeychainPathStatus("agy"); status != "denied" {
+		t.Fatalf("toolKeychainPathStatus(agy) locked = %q, want denied", status)
+	}
+
+	// Explicit GEMINI_HOME disables the host keychain bridge.
+	t.Setenv("GEMINI_HOME", filepath.Join(t.TempDir(), ".gemini"))
+	if check := checkAgyKeychain(); check != nil {
+		t.Fatalf("checkAgyKeychain() with GEMINI_HOME = %+v, want nil", check)
+	}
+	if status, _, _ := toolKeychainPathStatus("agy"); status != "" {
+		t.Fatalf("toolKeychainPathStatus(agy) with GEMINI_HOME = %q, want empty", status)
 	}
 }

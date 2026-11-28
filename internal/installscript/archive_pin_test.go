@@ -1,6 +1,7 @@
 package installscript
 
-// Tests for the arosl fork's --archive-sha256 pins in install.sh (FORK.md).
+// Tests for the arosl fork's changes to install.sh (FORK.md): the
+// --archive-sha256 pins, and the cosign signature of a -herdr.<n> release.
 
 import (
 	"crypto/sha256"
@@ -128,26 +129,94 @@ func pathWithout(t *testing.T, tools ...string) string {
 	return dir
 }
 
+// A fork release (v<upstream version>-herdr.<n>) is signed with cosign by
+// the fork's release.yml: upstream's minisign key cannot sign it. Every other
+// version keeps upstream's policy.
+func TestHerdrReleaseSignatureKind(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		kind    string
+	}{
+		{"v0.1.27-herdr.1", "cosign"},
+		{"0.1.27-herdr.0", "cosign"},
+		{"v1.0.0-herdr.12+build.3", "cosign"},
+		{"v0.1.27", "minisign"},
+		{"v0.1.27-herdr", "minisign"},
+		{"v0.1.27-herdr.01", "minisign"},
+		{"v0.1.27-herdr.1.2", "minisign"},
+		{"v0.1.27-rc.1", "minisign"},
+		{"v0.1.27-xherdr.1", "minisign"},
+		{"v0.1.17", "cosign"},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			stdout, stderr, code := runInstallFunc(t, []string{"RELEASE_VERSION=" + tc.version}, "",
+				`release_signature_kind "$RELEASE_VERSION"`, "")
+			if code != 0 || stdout != tc.kind+"\n" {
+				t.Fatalf("signature kind: exit=%d stdout=%q stderr=%q; want %s", code, stdout, stderr, tc.kind)
+			}
+		})
+	}
+}
+
+// herdrRelease is a fork release with its cosign signature only, as the
+// fork's release.yml publishes it; download_file serves its SHA256SUMS.
+const herdrRelease = `RELEASE='{"assets":[{"name":"SHA256SUMS","browser_download_url":"https://example.test/SHA256SUMS"},{"name":"SHA256SUMS.sig","browser_download_url":"https://example.test/SHA256SUMS.sig"}]}'
+ARCHIVE="$TMPDIR/caam_9.9.9-herdr.1_linux_amd64.tar.gz"
+printf 'verified-archive' > "$ARCHIVE"
+download_file() {
+    case "$1" in
+        */SHA256SUMS) printf '%s  caam_9.9.9-herdr.1_linux_amd64.tar.gz\n' "$ARCHIVE_SUM" > "$2" ;;
+        */SHA256SUMS.sig) printf 'fork cosign bundle\n' > "$2" ;;
+        *) return 1 ;;
+    esac
+}`
+
+const verifyHerdrRelease = `verify_release_assets "$RELEASE" v9.9.9-herdr.1 caam_9.9.9-herdr.1_linux_amd64.tar.gz "$ARCHIVE" "$TMPDIR"`
+
+// cosign checks a fork release against the fork's own release.yml identity.
+func TestHerdrReleaseVerifiedWithForkCosignIdentity(t *testing.T) {
+	setup := herdrRelease + `
+cosign() {
+    [ "$1" = verify-blob ] && [ "$7" = "https://github.com/arosl/coding_agent_account_manager/.github/workflows/release.yml@refs/tags/v9.9.9-herdr.1" ] &&
+        [ "$(cat "$3")" = 'fork cosign bundle' ]
+}`
+	env := []string{"ARCHIVE_SUM=" + sha256Hex("verified-archive")}
+	stdout, stderr, code := runInstallFunc(t, env, setup, verifyHerdrRelease, "")
+	if code != 0 || !strings.Contains(stdout+stderr, "Verified release signature and checksum") {
+		t.Fatalf("fork release: exit %d; stdout=%s stderr=%s", code, stdout, stderr)
+	}
+}
+
 // A fork release carries a cosign signature only. On a machine without
 // cosign (Ubuntu 24.04 packages none), the archive's pin stands in for the
 // signature; without a pin the installer still refuses, as upstream's does.
 func TestArchivePinStandsInForMissingCosign(t *testing.T) {
 	path := pathWithout(t, "python3", "jq", "grep", "awk", "sha256sum", "shasum", "head", "basename", "cat", "sed", "tr", "mktemp", "rm")
-	archive := "verified-archive"
-	setup := `RELEASE='{"assets":[{"name":"SHA256SUMS","browser_download_url":"https://example.test/SHA256SUMS"},{"name":"SHA256SUMS.sig","browser_download_url":"https://example.test/SHA256SUMS.sig"}]}'
-ARCHIVE="$TMPDIR/caam_9.9.9_linux_amd64.tar.gz"
-printf '` + archive + `' > "$ARCHIVE"
-download_file() { printf '` + sha256Hex(archive) + `  caam_9.9.9_linux_amd64.tar.gz\n' > "$2"; }`
-	body := `verify_release_assets "$RELEASE" v9.9.9 caam_9.9.9_linux_amd64.tar.gz "$ARCHIVE" "$TMPDIR"`
+	setup := herdrRelease
+	env := []string{"PATH=" + path, "ARCHIVE_SUM=" + sha256Hex("verified-archive")}
+	body := verifyHerdrRelease
 
-	stdout, stderr, code := runInstallFunc(t, []string{"PATH=" + path}, setup+`
-ARCHIVE_PIN=`+sha256Hex(archive), body, "")
-	if code != 0 || !strings.Contains(stdout+stderr, "pin stands in for the signature") {
+	stdout, stderr, code := runInstallFunc(t, env, setup+`
+ARCHIVE_PIN=`+sha256Hex("verified-archive"), body, "")
+	if code != 0 || !strings.Contains(stdout+stderr, "pin stands in for the signature") ||
+		!strings.Contains(stdout+stderr, "Verified release signature and checksum") {
 		t.Fatalf("pinned archive without cosign: exit %d; stdout=%s stderr=%s", code, stdout, stderr)
 	}
 
-	stdout, stderr, code = runInstallFunc(t, []string{"PATH=" + path}, setup, body, "")
-	if code == 0 || !strings.Contains(stdout+stderr, "cosign is required") {
-		t.Fatalf("unpinned archive without cosign: exit %d, want cosign is required; stdout=%s stderr=%s", code, stdout, stderr)
+	// Without a pin, and in CI too: upstream's installer has no checksum-only
+	// fallback any more.
+	for _, mode := range []string{"CI=false", "CI=true", "NONINTERACTIVE=1"} {
+		stdout, stderr, code = runInstallFunc(t, append(env[:len(env):len(env)], mode), setup, body, "")
+		if code == 0 || !strings.Contains(stdout+stderr, "cosign is required") {
+			t.Fatalf("unpinned archive without cosign (%s): exit %d, want cosign is required; stdout=%s stderr=%s", mode, code, stdout, stderr)
+		}
+	}
+
+	// The pin stands in for a missing verifier only, never for a failed
+	// checksum: SHA256SUMS that does not list the archive's hash is refused.
+	stdout, stderr, code = runInstallFunc(t, []string{"PATH=" + path, "ARCHIVE_SUM=" + sha256Hex("other-archive")}, setup+`
+ARCHIVE_PIN=`+sha256Hex("verified-archive"), body, "")
+	if code == 0 || !strings.Contains(stdout+stderr, "Checksum verification failed") {
+		t.Fatalf("pinned archive, SHA256SUMS mismatch: exit %d; stdout=%s stderr=%s", code, stdout, stderr)
 	}
 }

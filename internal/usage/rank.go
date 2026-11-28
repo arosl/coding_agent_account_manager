@@ -310,6 +310,15 @@ func classify(row ProfileUsage, model string, ceiling int, requireModelWindow bo
 	// Check the whole row before deriving headroom or considering credits.
 	if !u.NumericQuotaKnown() {
 		out.Reason = u.QuotaNote
+		if out.Reason == "" && u.PrimaryWindow == nil && u.SecondaryWindow == nil &&
+			u.TertiaryWindow == nil && len(u.ModelWindows) == 0 && len(u.ScopedWindows) == 0 {
+			out.Reason = "the provider reported no rate limit window for this profile"
+		}
+		if out.Reason == "" && u.Source == SourceCache {
+			if gov := GoverningWindow(u, model); gov == nil || !gov.ResetsAt.After(now) {
+				out.Reason = "cached quota has no future reset time; refresh usage before selecting this account"
+			}
+		}
 		if out.Reason == "" {
 			out.Reason = "numeric quota unavailable"
 		}
@@ -407,8 +416,21 @@ func bindingUsage(u *UsageInfo, model string) (int, string, bool) {
 		if c.w == nil || c.w.Unmeasured {
 			continue
 		}
-		if !found || c.w.UsedPercent > used {
-			used = c.w.UsedPercent
+		// Legacy normalized rows can carry either numeric representation.
+		// Retain the stricter one so a fractional 1.0 is never read as 0%.
+		percent := c.w.UsedPercent
+		fractionPercent := int(c.w.Utilization * 100)
+		// Multiplication can round an exact integer boundary downward (for
+		// example 0.57*100). Compare the next boundary on the fraction scale
+		// before truncating, without rounding genuinely sub-boundary usage up.
+		if fractionPercent < 100 && c.w.Utilization >= float64(fractionPercent+1)/100 {
+			fractionPercent++
+		}
+		if fractionPercent > percent {
+			percent = fractionPercent
+		}
+		if !found || percent > used {
+			used = percent
 			name = c.name
 			found = true
 		}
@@ -418,7 +440,9 @@ func bindingUsage(u *UsageInfo, model string) (int, string, bool) {
 
 // GoverningWindow returns the window whose reset time orders a profile under
 // RankEarliestResetHeadroom: the LONGEST allowance the profile reports that
-// still has a known reset time.
+// applies to model and still has a known reset time. Headroom uses the most
+// constrained percentage independently; a less-used overlapping allowance
+// can have the governing duration and reset.
 //
 // The longest window is the included allowance being preserved or spent — a
 // weekly cap, not the five-hour window that rolls over on its own several
@@ -434,19 +458,8 @@ func GoverningWindow(u *UsageInfo, model string) *UsageWindow {
 		return nil
 	}
 
-	windows := []*UsageWindow{u.PrimaryWindow, u.SecondaryWindow, u.TertiaryWindow}
-	if model != "" {
-		if w := u.ScopedLimit(model); w != nil {
-			windows = append(windows, w)
-		}
-	} else {
-		for _, w := range u.ModelWindows {
-			windows = append(windows, w)
-		}
-	}
-
 	var best *UsageWindow
-	for _, w := range windows {
+	for _, w := range u.applicableWindows(model) {
 		if w == nil || w.ResetsAt.IsZero() {
 			continue
 		}
@@ -480,9 +493,26 @@ func governingWindowName(u *UsageInfo, gov *UsageWindow, model string) string {
 	case gov == u.ScopedLimit(model):
 		return "scoped"
 	}
+	var modelName string
 	for name, w := range u.ModelWindows {
 		if w == gov {
-			return "scoped:" + name
+			if modelName == "" || name < modelName {
+				modelName = name
+			}
+		}
+	}
+	if modelName != "" {
+		return "scoped:" + modelName
+	}
+	for _, w := range u.ScopedWindows {
+		if w == gov {
+			if w.Label != "" {
+				return "scoped:" + w.Label
+			}
+			if w.ModelID != "" {
+				return "scoped:" + w.ModelID
+			}
+			return "scoped"
 		}
 	}
 	return "unknown"
@@ -541,10 +571,15 @@ func sortByAvailability(profiles []RankedProfile) {
 // scopedQuotaLabel names the model a scoped window belongs to, for providers
 // that report one without a display name.
 func scopedQuotaLabel(w *UsageWindow) string {
-	if w == nil || w.Label == "" {
-		return "model quota"
+	if w != nil {
+		if w.Label != "" {
+			return w.Label
+		}
+		if w.ModelID != "" {
+			return w.ModelID
+		}
 	}
-	return w.Label
+	return "model quota"
 }
 
 // formatRankDuration renders a reset horizon compactly.

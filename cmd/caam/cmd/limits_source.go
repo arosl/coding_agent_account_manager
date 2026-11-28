@@ -29,6 +29,8 @@ package cmd
 //     routing verdict a controller would act on. `--source` is the override.
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,6 +42,7 @@ import (
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/authfile"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/health"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/profile"
+	claudeprovider "github.com/Dicklesworthstone/coding_agent_account_manager/internal/provider/claude"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/shallow"
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/usage"
 )
@@ -62,6 +65,7 @@ const credentialSourceNames = "vault, isolated, shallow, live"
 // the name at all is credStateMissing.
 const (
 	credStateMissing = "missing"
+	credStateInvalid = "invalid"
 	credStateExpired = "expired"
 	credStateUnknown = "unknown"
 	credStateHealthy = "healthy"
@@ -106,10 +110,13 @@ type credentialCandidate struct {
 	Token      string
 	State      string
 	ExpiresAt  time.Time
+	// Err makes a present but unusable source different from an absent one.
+	// Never silently route around a conflicting or malformed selected login.
+	Err error
 }
 
 // Found reports whether this namespace actually holds a credential.
-func (c credentialCandidate) Found() bool { return c.State != credStateMissing }
+func (c credentialCandidate) Found() bool { return c.State != credStateMissing && c.Err == nil }
 
 // resolvedCredential is the outcome of a --profile lookup.
 type resolvedCredential struct {
@@ -167,8 +174,9 @@ func (l credentialLookup) candidatePaths(namespace, provider, name string) []str
 		case "claude":
 			return []string{
 				filepath.Join(dir, ".credentials.json"),
-				filepath.Join(dir, ".claude.json"),
 				filepath.Join(dir, "auth.json"),
+				filepath.Join(dir, "settings.json"),
+				filepath.Join(dir, ".claude.json"),
 			}
 		case "codex":
 			return []string{filepath.Join(dir, "auth.json")}
@@ -187,12 +195,11 @@ func (l credentialLookup) candidatePaths(namespace, provider, name string) []str
 		}
 		switch provider {
 		case "claude":
-			// Legacy HOME layout first, then the XDG layout an in-app
-			// /login writes under `caam exec` (issues #70, #72, #100).
-			return []string{
-				filepath.Join(prof.HomePath(), ".claude", ".credentials.json"),
-				filepath.Join(prof.XDGConfigPath(), "claude-code", ".credentials.json"),
+			path, _, err := isolatedClaudeQuotaPaths(prof)
+			if err != nil {
+				return nil // inspect retains the selection error for this source.
 			}
+			return []string{path}
 		case "codex":
 			return []string{filepath.Join(prof.CodexHomePath(), "auth.json")}
 		case "grok":
@@ -232,8 +239,19 @@ func (l credentialLookup) claudeJSONPath(namespace, provider, name string) strin
 	}
 	switch namespace {
 	case credNamespaceVault:
-		if l.ActiveName != nil && l.LiveHome != "" && l.ActiveName(provider) == name {
-			return filepath.Join(l.LiveHome, ".claude.json")
+		if l.ActiveName != nil && l.ActiveName(provider) == name {
+			getenv := l.LiveEnv
+			if getenv == nil {
+				getenv = os.Getenv
+			}
+			if dir := getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+				// The selected credentials and cached state share one directory.
+				// A missing cache cannot borrow a different host login's state.
+				return filepath.Join(dir, ".claude.json")
+			}
+			if l.LiveHome != "" {
+				return filepath.Join(l.LiveHome, ".claude.json")
+			}
 		}
 		return filepath.Join(l.VaultDir, provider, name, ".claude.json")
 	case credNamespaceIsolated:
@@ -244,7 +262,11 @@ func (l credentialLookup) claudeJSONPath(namespace, provider, name string) strin
 		if err != nil {
 			return ""
 		}
-		return filepath.Join(prof.HomePath(), ".claude.json")
+		_, state, err := isolatedClaudeQuotaPaths(prof)
+		if err != nil {
+			return "" // An ambiguous account cannot supply cached routing data.
+		}
+		return state
 	case credNamespaceShallow:
 		if l.Shallow == nil {
 			return ""
@@ -260,6 +282,12 @@ func (l credentialLookup) claudeJSONPath(namespace, provider, name string) strin
 
 // inspect reads what one namespace holds for (provider, name).
 func (l credentialLookup) inspect(namespace, provider, name string) credentialCandidate {
+	if namespace == credNamespaceIsolated && provider == "claude" {
+		return l.inspectIsolatedClaude(name)
+	}
+	if namespace == credNamespaceVault && provider == "claude" {
+		return l.inspectVaultClaude(name)
+	}
 	out := credentialCandidate{Namespace: namespace, State: credStateMissing}
 	paths := l.candidatePaths(namespace, provider, name)
 	if len(paths) == 0 {
@@ -292,6 +320,87 @@ func (l credentialLookup) inspect(namespace, provider, name string) credentialCa
 	return out
 }
 
+func (l credentialLookup) inspectVaultClaude(name string) credentialCandidate {
+	dir := filepath.Join(l.VaultDir, "claude", name)
+	out := credentialCandidate{
+		Namespace: credNamespaceVault, State: credStateMissing,
+		Path:       filepath.Join(dir, ".credentials.json"),
+		ClaudeJSON: l.claudeJSONPath(credNamespaceVault, "claude", name),
+	}
+	selected, err := usage.ReadClaudeProfileCredentials(dir)
+	if selected.Path != "" {
+		out.Path = selected.Path
+	}
+	if err != nil {
+		if selected.Path == "" && errors.Is(err, os.ErrNotExist) {
+			return out
+		}
+		out.State, out.Err = credStateInvalid, err
+		return out
+	}
+	out.Token = selected.AccessToken
+	out.State, out.ExpiresAt = l.credentialExpiryState(selected.ExpiresAt, selected.Renewable)
+	return out
+}
+
+// Resolve through the same read-only provider selector as caam exec. Neither
+// token freshness nor a parse failure may select an ignored legacy login.
+// The paired cache follows CLAUDE_CONFIG_DIR too; only a legacy-only profile
+// may use home/.claude.json when its nested state is absent. No preparation,
+// environment mutation, keychain access, or token renewal belongs here.
+func isolatedClaudeQuotaPaths(prof *profile.Profile) (credential, state string, err error) {
+	if prof == nil || prof.AuthMode != "oauth" {
+		return "", "", fmt.Errorf("isolated Claude quota requires an OAuth profile")
+	}
+	env, err := claudeprovider.New().Env(context.Background(), prof)
+	if err != nil {
+		// Selection errors must not include a credential parser's input.
+		return "", "", fmt.Errorf("isolated Claude source is conflicting or unreadable; resolve the profile before reading quota")
+	}
+	dir := env["CLAUDE_CONFIG_DIR"]
+	if dir == "" {
+		return "", "", fmt.Errorf("isolated Claude configuration directory is unavailable")
+	}
+	state = filepath.Join(dir, ".claude.json")
+	if dir == filepath.Join(prof.HomePath(), ".claude") {
+		if _, err := os.Stat(state); os.IsNotExist(err) {
+			state = filepath.Join(prof.HomePath(), ".claude.json")
+		}
+	}
+	return filepath.Join(dir, ".credentials.json"), state, nil
+}
+
+func (l credentialLookup) inspectIsolatedClaude(name string) credentialCandidate {
+	out := credentialCandidate{Namespace: credNamespaceIsolated, State: credStateMissing}
+	if l.Profiles == nil {
+		return out
+	}
+	prof, err := l.Profiles.Load("claude", name)
+	if err != nil {
+		if !errors.Is(err, profile.ErrNotFound) {
+			out.State = credStateInvalid
+			out.Err = fmt.Errorf("isolated Claude profile is unreadable")
+		}
+		return out
+	}
+	out.Path, out.ClaudeJSON, err = isolatedClaudeQuotaPaths(prof)
+	if err == nil {
+		out.Token, _, err = usage.ReadClaudeCredentials(out.Path)
+		if errors.Is(err, os.ErrNotExist) {
+			return out // No supported quota credential in the selected layout.
+		}
+		if err != nil || strings.TrimSpace(out.Token) == "" {
+			err = fmt.Errorf("selected isolated Claude credential is missing or invalid; no other login was used")
+		}
+	}
+	if err != nil {
+		out.State, out.Err, out.Token = credStateInvalid, err, ""
+		return out
+	}
+	out.State, out.ExpiresAt = l.credentialState("claude", out.Path)
+	return out
+}
+
 // credentialState classifies a credential file that was read successfully.
 // Claude/Codex retain their renewable-credential classification (issue #102).
 // Native quota reads use access credentials only and cannot renew them.
@@ -302,7 +411,11 @@ func (l credentialLookup) credentialState(provider, path string) (string, time.T
 	)
 	switch provider {
 	case "claude":
-		info, err = health.ParseClaudeExpiry(filepath.Dir(path))
+		var data []byte
+		data, err = os.ReadFile(path)
+		if err == nil {
+			info, err = health.ParseClaudeCredentialExpiry(path, data)
+		}
 	case "codex":
 		info, err = health.ParseCodexExpiry(path)
 	case "grok":
@@ -313,15 +426,22 @@ func (l credentialLookup) credentialState(provider, path string) (string, time.T
 	if err != nil || info == nil || info.ExpiresAt.IsZero() {
 		return credStateUnknown, time.Time{}
 	}
+	renewable := info.Renewable && provider != "grok" && provider != "cursor"
+	return l.credentialExpiryState(info.ExpiresAt, renewable)
+}
+
+func (l credentialLookup) credentialExpiryState(expiresAt time.Time, renewable bool) (string, time.Time) {
+	if expiresAt.IsZero() {
+		return credStateUnknown, time.Time{}
+	}
 	now := l.Now
 	if now.IsZero() {
 		now = time.Now()
 	}
-	renewable := info.Renewable && provider != "grok" && provider != "cursor"
-	if info.ExpiresAt.After(now) || renewable {
-		return credStateHealthy, info.ExpiresAt
+	if expiresAt.After(now) || renewable {
+		return credStateHealthy, expiresAt
 	}
-	return credStateExpired, info.ExpiresAt
+	return credStateExpired, expiresAt
 }
 
 // resolveProfileCredential picks the namespace to read a named profile from
@@ -342,7 +462,7 @@ func resolveProfileCredential(l credentialLookup, provider, name, source string)
 
 	found := make([]credentialCandidate, 0, len(credNamespaces))
 	for _, ns := range credNamespaces {
-		if c := l.inspect(ns, provider, name); c.Found() {
+		if c := l.inspect(ns, provider, name); c.Found() || c.Err != nil {
 			found = append(found, c)
 		}
 	}
@@ -350,6 +470,9 @@ func resolveProfileCredential(l credentialLookup, provider, name, source string)
 	if source != "" {
 		for _, c := range found {
 			if c.Namespace == source {
+				if c.Err != nil {
+					return nil, fmt.Errorf("%s/%s: %w", provider, name, c.Err)
+				}
 				res := &resolvedCredential{Selected: c, Explicit: true}
 				res.Alternatives = othersThan(found, source)
 				return res, nil
@@ -363,6 +486,9 @@ func resolveProfileCredential(l credentialLookup, provider, name, source string)
 	}
 
 	selected := found[0] // credNamespaces order: vault first
+	if selected.Err != nil {
+		return nil, fmt.Errorf("%s/%s: %w", provider, name, selected.Err)
+	}
 	res := &resolvedCredential{Selected: selected}
 	res.Alternatives = othersThan(found, selected.Namespace)
 	for _, alt := range res.Alternatives {

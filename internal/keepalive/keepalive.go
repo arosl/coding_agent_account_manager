@@ -8,15 +8,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/config"
+	"github.com/Dicklesworthstone/coding_agent_account_manager/internal/identity"
 )
 
 const (
@@ -37,6 +40,9 @@ type Options struct {
 	Now           func() time.Time
 	ClaudeBin     string
 	GrokBin       string
+	// IdentityClient may supply a transport for the fixed Claude profile
+	// endpoint. It never changes the endpoint or redirect policy.
+	IdentityClient *http.Client
 
 	// AfterRenew runs under the keepalive lock after a live credential is
 	// verified, including valid grants skipped by TTL or minimum gap. It may
@@ -47,21 +53,29 @@ type Options struct {
 
 // Result deliberately excludes provider output, tokens, credential hashes, and
 // the child environment. Ref identifies the actual live owner for automation.
+//
+// When the native CLI exits unsuccessfully, the Native* fields describe why
+// without carrying provider text: the exit code, and for Claude the HTTP
+// status of a rejected API request and Claude's own terminal reason, both
+// read from its JSON result and validated against fixed formats.
 type Result struct {
-	Provider       string       `json:"provider"`
-	Profile        string       `json:"profile"`
-	Kind           string       `json:"kind"`
-	Ref            string       `json:"ref"`
-	AuthPath       string       `json:"auth_path"`
-	Status         string       `json:"status"`
-	Reason         string       `json:"reason,omitempty"`
-	Success        bool         `json:"success"`
-	Attempted      bool         `json:"attempted"`
-	ExpiresBefore  time.Time    `json:"expires_before,omitempty"`
-	ExpiresAfter   time.Time    `json:"expires_after,omitempty"`
-	NextEligibleAt time.Time    `json:"next_eligible_at,omitempty"`
-	SyncedProfiles []string     `json:"synced_profiles,omitempty"`
-	Sync           []SyncResult `json:"sync,omitempty"`
+	Provider             string       `json:"provider"`
+	Profile              string       `json:"profile"`
+	Kind                 string       `json:"kind"`
+	Ref                  string       `json:"ref"`
+	AuthPath             string       `json:"auth_path"`
+	Status               string       `json:"status"`
+	Reason               string       `json:"reason,omitempty"`
+	Success              bool         `json:"success"`
+	Attempted            bool         `json:"attempted"`
+	ExpiresBefore        time.Time    `json:"expires_before,omitempty"`
+	ExpiresAfter         time.Time    `json:"expires_after,omitempty"`
+	NextEligibleAt       time.Time    `json:"next_eligible_at,omitempty"`
+	NativeExitCode       *int         `json:"native_exit_code,omitempty"`
+	NativeAPIErrorStatus int          `json:"native_api_error_status,omitempty"`
+	NativeTerminalReason string       `json:"native_terminal_reason,omitempty"`
+	SyncedProfiles       []string     `json:"synced_profiles,omitempty"`
+	Sync                 []SyncResult `json:"sync,omitempty"`
 }
 
 var (
@@ -144,7 +158,7 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 		return result
 	}
 	result.ExpiresBefore = before.ExpiresAt
-	if !SameAccount(grant.Identity, before.Identity) {
+	if !sameDiscoveredAccount(grant, before) {
 		result.Status, result.Reason = "blocked", "account_changed_since_discovery"
 		return result
 	}
@@ -214,7 +228,7 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 		return result
 	}
 	result.ExpiresBefore = before.ExpiresAt
-	if !SameAccount(grant.Identity, before.Identity) {
+	if !sameDiscoveredAccount(grant, before) {
 		result.Status, result.Reason = "blocked", "account_changed_since_discovery"
 		return result
 	}
@@ -262,20 +276,39 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 	cmd := exec.CommandContext(cctx, bin, args...)
 	cmd.Dir = workDir
 	cmd.Env = nativeEnv(grant, os.Environ())
-	// Provider errors can contain opaque credentials. Discard both streams
-	// without copy pipes that a native wrapper's descendants could retain.
-	output, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	// Provider errors can contain opaque credentials. Discard stderr, and use
+	// files rather than copy pipes that a native wrapper's descendants could
+	// retain. Claude's JSON result goes to a private file outside the empty
+	// working directory; only validated, non-secret fields are read back.
+	discard, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
 		result.Status, result.Reason = "failed", "native_output_unavailable"
 		return result
 	}
-	defer output.Close()
-	cmd.Stdout, cmd.Stderr = output, output
+	defer discard.Close()
+	cmd.Stdout, cmd.Stderr = discard, discard
+	resultPath := ""
+	if grant.Provider == "claude" {
+		resultFile, err := os.CreateTemp("", "caam-keepalive-result-")
+		if err != nil {
+			result.Status, result.Reason = "failed", "native_output_unavailable"
+			return result
+		}
+		resultPath = resultFile.Name()
+		defer os.Remove(resultPath)
+		defer resultFile.Close()
+		cmd.Stdout = resultFile
+	}
 	result.Attempted = true
 	runErr := runNativeCommand(cctx, cmd)
 	if errors.Is(runErr, errNativeCleanup) {
 		result.Status, result.Reason = "failed", "native_cleanup_failed"
 		return result
+	}
+	if runErr != nil && cctx.Err() == nil {
+		// After a timeout or cancellation the exit status is keepalive's own
+		// kill (on Windows, the job's exit code 1), not the CLI's failure.
+		recordNativeFailure(&result, runErr, resultPath)
 	}
 	// Always inspect the file, including nonzero exit and timeout. Grok can
 	// delete a rejected auth.json yet return exit status zero.
@@ -285,6 +318,19 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 		return result
 	}
 	result.ExpiresAfter = after.ExpiresAt
+	if grant.Provider == "claude" && before.claudeIdentity != nil && after.claudeIdentity == nil {
+		binding, verifyErr := identity.VerifyClaudeCredentials(ctx, after.data, opts.IdentityClient)
+		if verifyErr != nil {
+			result.Status, result.Reason = "failed", "renewed_identity_unverified"
+			return result
+		}
+		after.claudeIdentity = binding
+		after.Identity = accountIdentityFromClaude(binding.Identity)
+		if err := cacheClaudeIdentity(grant, after); err != nil {
+			result.Status, result.Reason = "failed", "credential_changed_after_renewal"
+			return result
+		}
+	}
 	if !SameAccount(before.Identity, after.Identity) {
 		result.Status, result.Reason = "failed", "account_changed"
 		return result
@@ -308,6 +354,13 @@ func runGrant(ctx context.Context, grant Grant, opts Options) Result {
 	// Formatting, metadata, or token changes without an extended lifetime are
 	// not proof of renewal. The native CLI may legitimately defer renewal.
 	renewed := after.ExpiresAt.After(before.ExpiresAt)
+	if runErr != nil && !renewed && cctx.Err() == nil && result.NativeAPIErrorStatus == http.StatusTooManyRequests {
+		// The API accepted the login and refused only the request. The
+		// credential passed every check above, which is what keepalive
+		// verifies, so report the rate limit without failing (#129).
+		result.Status, result.Success = "rate_limited", true
+		return synchronizeResult(ctx, grant, after, opts, result)
+	}
 	if runErr != nil && !renewed {
 		result.Status, result.Reason = "failed", "native_cli_failed"
 		if cctx.Err() != nil {
@@ -336,6 +389,19 @@ func synchronizeResult(ctx context.Context, grant Grant, current CredentialSnaps
 		syncCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
 		defer cancel()
 		var err error
+		if grant.Provider == "claude" && current.claudeIdentity == nil {
+			binding, verifyErr := identity.VerifyClaudeCredentials(syncCtx, current.data, opts.IdentityClient)
+			if verifyErr != nil {
+				result.Sync = syncSkipped("source_identity_unverified", "Claude token identity could not be verified; saved credentials were left unchanged")
+				return result
+			}
+			current.claudeIdentity = binding
+			current.Identity = accountIdentityFromClaude(binding.Identity)
+			if err := cacheClaudeIdentity(grant, current); err != nil {
+				result.Sync = syncSkipped("source_changed", "Claude credentials changed during identity verification; saved credentials were left unchanged")
+				return result
+			}
+		}
 		result.Sync, err = opts.AfterRenew(syncCtx, grant, current)
 		for _, syncResult := range result.Sync {
 			if syncResult.Status == "synced" {
@@ -351,6 +417,19 @@ func synchronizeResult(ctx context.Context, grant Grant, current CredentialSnaps
 		}
 	}
 	return result
+}
+
+func sameDiscoveredAccount(grant Grant, current CredentialSnapshot) bool {
+	if grant.Provider != "claude" {
+		return SameAccount(grant.Identity, current.Identity)
+	}
+	// A stale .claude.json cannot authorize a different token generation.
+	// Exact captured bytes remain usable offline, including an expired grant
+	// that the native CLI must renew. A changed generation needs bound IDs.
+	if grant.CredentialFingerprint != "" && grant.CredentialFingerprint == current.Fingerprint {
+		return true
+	}
+	return grant.Identity.Verified && current.Identity.Verified && SameAccount(grant.Identity, current.Identity)
 }
 
 func applyMinGap(result *Result, snapshot CredentialSnapshot, statePath string, opts Options) bool {
@@ -381,6 +460,52 @@ func credentialReadReason(err error) string {
 		return "credential_missing"
 	}
 	return "credential_invalid"
+}
+
+// Claude's terminal reasons are short snake_case identifiers such as
+// "api_error". Anything else could be free text and is not reported.
+var nativeTerminalReasonFormat = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+// recordNativeFailure explains an unsuccessful native exit without provider
+// text: the process exit code (absent when a signal ended it) and, for
+// Claude, two validated fields of its JSON result.
+func recordNativeFailure(result *Result, runErr error, resultPath string) {
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		if code := exitErr.ExitCode(); code >= 0 {
+			result.NativeExitCode = &code
+		}
+	}
+	if resultPath != "" {
+		result.NativeAPIErrorStatus, result.NativeTerminalReason = readClaudeFailure(resultPath)
+	}
+}
+
+// readClaudeFailure reads only api_error_status and terminal_reason from a
+// Claude --output-format json result. The result text and every other field
+// are ignored, and a missing, malformed, or out-of-range value is dropped.
+func readClaudeFailure(path string) (int, string) {
+	data, err := readRegular(path)
+	if err != nil {
+		return 0, ""
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil {
+		return 0, ""
+	}
+	var kind string
+	if json.Unmarshal(fields["type"], &kind) != nil || kind != "result" {
+		return 0, ""
+	}
+	var status int
+	if json.Unmarshal(fields["api_error_status"], &status) != nil || status < 100 || status > 599 {
+		status = 0
+	}
+	var reason string
+	if json.Unmarshal(fields["terminal_reason"], &reason) != nil || !nativeTerminalReasonFormat.MatchString(reason) {
+		reason = ""
+	}
+	return status, reason
 }
 
 func grantKey(grant Grant) string {
@@ -442,6 +567,9 @@ func accountStateKey(identity AccountIdentity) string {
 	if identity.AccountID == "" {
 		key = "email:" + strings.ToLower(identity.Email)
 	}
+	if identity.OrganizationID != "" {
+		key += "\x00organization:" + identity.OrganizationID
+	}
 	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:])
 }
@@ -476,7 +604,9 @@ func nativeCommand(provider string, opts Options) (string, []string, error) {
 	switch provider {
 	case "claude":
 		bin = opts.ClaudeBin
-		args = []string{"-p", "ping", "--model", "haiku", "--effort", "low",
+		// JSON output reports an API rejection's HTTP status in a structured
+		// field, so a failure can be explained without echoing provider text.
+		args = []string{"-p", "ping", "--output-format", "json", "--model", "haiku", "--effort", "low",
 			"--safe-mode", "--max-turns", "1",
 			"--no-session-persistence", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`,
 			"--setting-sources", "project", "--settings", `{"disableAllHooks":true,"disableClaudeAiConnectors":true}`,
